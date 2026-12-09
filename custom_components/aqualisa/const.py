@@ -56,3 +56,10 @@ KEY_TIMESTAMP = "timestamp"
 KEY_SOURCE = "_source"
 SOURCE_PUSH = "push"
 SOURCE_POLL = "poll"
+
+# API messageCodes meaning the credentials themselves are wrong, as opposed to a
+# transient server or network failure. Only these should trigger a reauth prompt.
+AUTH_ERROR_CODES = frozenset({
+    "username_or_password_incorrect",
+    "account_locked",
+})

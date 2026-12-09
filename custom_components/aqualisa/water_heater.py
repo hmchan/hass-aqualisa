@@ -10,9 +10,11 @@ from homeassistant.components.water_heater import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import API_ERRORS
 from .const import (
     DOMAIN,
     DURATION_DEFAULT,
@@ -142,9 +144,14 @@ class AqualisaWaterHeater(WaterHeaterEntity):
             if self._is_on:
                 outlet_id = self._get_outlet_id()
                 if outlet_id is not None:
-                    await self._coordinator.api.update_shower(
-                        self._shower_id, outlet_id, self._selected_flow, self._target_temp,
-                    )
+                    try:
+                        await self._coordinator.api.update_shower(
+                            self._shower_id, outlet_id, self._selected_flow, self._target_temp,
+                        )
+                    except API_ERRORS as err:
+                        raise HomeAssistantError(
+                            f"Failed to set the shower temperature: {err}"
+                        ) from err
             self.async_write_ha_state()
 
     async def async_set_operation_mode(self, operation_mode: str) -> None:
@@ -158,21 +165,28 @@ class AqualisaWaterHeater(WaterHeaterEntity):
         """Turn on the shower."""
         outlet_id = self._get_outlet_id()
         if outlet_id is None:
-            _LOGGER.error("No outlet available for shower %d", self._shower_id)
-            return
+            raise HomeAssistantError(
+                f"No outlet is configured for shower {self._shower_id}"
+            )
         settings = self._coordinator.shower_settings.get(self._shower_id, {})
         flow = settings.get("flow", self._selected_flow)
         duration = settings.get("duration", self._duration)
-        await self._coordinator.api.start_shower(
-            self._shower_id, outlet_id, flow,
-            self._target_temp, duration,
-        )
+        try:
+            await self._coordinator.api.start_shower(
+                self._shower_id, outlet_id, flow,
+                self._target_temp, duration,
+            )
+        except API_ERRORS as err:
+            raise HomeAssistantError(f"Failed to turn on the shower: {err}") from err
         self._is_on = True
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the shower."""
-        await self._coordinator.api.stop_shower(self._shower_id)
+        try:
+            await self._coordinator.api.stop_shower(self._shower_id)
+        except API_ERRORS as err:
+            raise HomeAssistantError(f"Failed to turn off the shower: {err}") from err
         self._is_on = False
         self.async_write_ha_state()
 

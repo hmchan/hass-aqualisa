@@ -6,9 +6,11 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity, SwitchDeviceClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import API_ERRORS
 from .const import (
     DOMAIN,
     DURATION_DEFAULT,
@@ -81,21 +83,28 @@ class AqualisaShowerSwitch(SwitchEntity):
         """Turn on the shower."""
         outlet_id = self._get_outlet_id()
         if outlet_id is None:
-            _LOGGER.error("No outlet available for shower %d", self._shower_id)
-            return
+            raise HomeAssistantError(
+                f"No outlet is configured for shower {self._shower_id}"
+            )
         settings = self._coordinator.shower_settings.get(self._shower_id, {})
         flow = settings.get("flow", FLOW_MAX)
         duration = settings.get("duration", DURATION_DEFAULT)
         temp = settings.get("temperature", TEMP_DEFAULT)
-        await self._coordinator.api.start_shower(
-            self._shower_id, outlet_id, flow, temp, duration,
-        )
+        try:
+            await self._coordinator.api.start_shower(
+                self._shower_id, outlet_id, flow, temp, duration,
+            )
+        except API_ERRORS as err:
+            raise HomeAssistantError(f"Failed to turn on the shower: {err}") from err
         self._attr_is_on = True
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the shower."""
-        await self._coordinator.api.stop_shower(self._shower_id)
+        try:
+            await self._coordinator.api.stop_shower(self._shower_id)
+        except API_ERRORS as err:
+            raise HomeAssistantError(f"Failed to turn off the shower: {err}") from err
         self._attr_is_on = False
         self.async_write_ha_state()
 

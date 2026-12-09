@@ -38,6 +38,13 @@ class AqualisaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._password = user_input[CONF_PASSWORD]
             self._region = user_input.get(CONF_REGION, REGION_UK)
 
+            # Claim the account before doing any network work. Adding it twice
+            # would collide the entities' unique ids and start a second push
+            # client. This sits outside the try below on purpose: the abort it
+            # raises must not be caught by the broad handlers there.
+            await self.async_set_unique_id(self._username.strip().lower())
+            self._abort_if_unique_id_configured()
+
             try:
                 session = aiohttp.ClientSession()
                 try:

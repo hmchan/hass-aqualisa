@@ -7,10 +7,14 @@ from datetime import datetime, timezone
 
 import aiohttp
 
-from .const import BASE_URL_EU, BASE_URL_UK, REGION_EU
+from .const import AUTH_ERROR_CODES, BASE_URL_EU, BASE_URL_UK, REGION_EU
 
-MAX_RETRIES = 10
+# Keep retries short. This helper backs config entry setup as well as the
+# control calls, so a long backoff would stall setup and, worse, turn a shower
+# on minutes after the user asked for it.
+MAX_RETRIES = 3
 RETRY_BACKOFF_BASE = 1  # seconds
+MAX_RETRY_DELAY = 2  # seconds
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -21,6 +25,22 @@ class AqualisaApiError(Exception):
     def __init__(self, message: str, errors: list | None = None):
         super().__init__(message)
         self.errors = errors or []
+
+    @property
+    def message_codes(self) -> list[str]:
+        """Message codes the API returned with this error."""
+        return [e.get("messageCode", "") for e in self.errors]
+
+    @property
+    def is_auth_failure(self) -> bool:
+        """True when the credentials are wrong, rather than the service failing."""
+        return any(code in AUTH_ERROR_CODES for code in self.message_codes)
+
+
+# Everything a call can raise when the request does not get through. Platforms
+# catch this and re-raise as HomeAssistantError so the user sees a real message
+# instead of an unhandled traceback.
+API_ERRORS = (AqualisaApiError, OSError, aiohttp.ClientError)
 
 
 class AqualisaApi:
@@ -84,15 +104,22 @@ class AqualisaApi:
 
     async def _request(
         self, method: str, path: str, role: str = "appuserrole",
-        body: dict | None = None, auth: bool = True,
+        body: dict | None = None, auth: bool = True, retry: bool = True,
     ) -> dict:
+        """Call the API, optionally retrying transient connection failures.
+
+        Pass retry=False for anything that physically acts on the shower. A
+        retried control call can land long after the user asked for it, which
+        for a shower means water starting unexpectedly.
+        """
         url = f"{self.base_url}/{role}/{path}" if role else f"{self.base_url}/{path}"
         headers = {"accept": "application/json"}
         if auth and self._access_token:
             headers["Authorization"] = f"Bearer {self._access_token}"
 
+        attempts = MAX_RETRIES if retry else 1
         last_err: Exception | None = None
-        for attempt in range(MAX_RETRIES):
+        for attempt in range(attempts):
             try:
                 if method == "GET":
                     async with self._session.get(url, headers=headers) as resp:
@@ -115,10 +142,12 @@ class AqualisaApi:
 
             except (OSError, aiohttp.ClientError) as err:
                 last_err = err
-                delay = RETRY_BACKOFF_BASE * (2 ** attempt)
+                if attempt == attempts - 1:
+                    break
+                delay = min(RETRY_BACKOFF_BASE * (2 ** attempt), MAX_RETRY_DELAY)
                 _LOGGER.warning(
                     "Aqualisa API request failed (attempt %d/%d): %s. Retrying in %ds",
-                    attempt + 1, MAX_RETRIES, err, delay,
+                    attempt + 1, attempts, err, delay,
                 )
                 await asyncio.sleep(delay)
 
@@ -227,7 +256,7 @@ class AqualisaApi:
             "temperature": temperature,
             "timestamp": timestamp,
             "maximumDuration": duration,
-        })
+        }, retry=False)
         return data.get("details", {})
 
     async def stop_shower(self, shower_id: int) -> dict:
@@ -236,7 +265,7 @@ class AqualisaApi:
         data = await self._request("POST", "appliancecontrolmodule/stop", body={
             "appliancesId": shower_id,
             "timestamp": timestamp,
-        })
+        }, retry=False)
         return data.get("details", {})
 
     async def update_shower(
@@ -248,7 +277,7 @@ class AqualisaApi:
             "outletsId": outlet_id,
             "flow": flow,
             "temperature": temperature,
-        })
+        }, retry=False)
         return data.get("details", {})
 
     async def register_push(self, installation_id: str, fcm_token: str) -> dict:
