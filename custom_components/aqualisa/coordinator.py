@@ -65,6 +65,12 @@ FCM_CREDENTIALS_STORAGE_VERSION = 1
 # at their last known value indefinitely.
 POLL_INTERVAL = timedelta(minutes=5)
 
+# How long after a start or stop to disregard on/off reports that contradict it.
+# A message already on its way when the command was sent still describes the
+# old state, and would otherwise flip an entity back for a second or so before
+# the shower's own confirmation arrives.
+COMMAND_GRACE = 5.0  # seconds
+
 # appliancesmodule/view reports live state as camelCase under lastUsageData,
 # while push messages use snake_case. Normalise to the push names so entities
 # have a single code path for both sources.
@@ -121,6 +127,9 @@ class AqualisaCoordinator:
         self.shower_settings: dict[int, dict] = {}
         self._seeded: set[int] = set()
         self._last_push: dict[int, float] = {}  # shower_id -> monotonic time
+        # shower_id -> (expected on/off, monotonic deadline) for a command that
+        # has been accepted but that the shower has not yet reported acting on.
+        self._pending_command: dict[int, tuple[bool, float]] = {}
         self._poll_failing: bool = False
         self._fcm_client: FcmPushClient | None = None
         self._fcm_credentials: dict | None = None
@@ -203,7 +212,10 @@ class AqualisaCoordinator:
             live = self.live_state(shower_id)
             if live:
                 self._adopt_requested(shower_id, live)
-                async_dispatcher_send(self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}", live)
+                async_dispatcher_send(
+                    self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}",
+                    self._settle(shower_id, live),
+                )
 
     def _poll_failed(self, err: Exception) -> None:
         """Log a poll failure once, not on every attempt of an outage."""
@@ -289,6 +301,38 @@ class AqualisaCoordinator:
 
     # ----- control -----
 
+    def _expect(self, shower_id: int, on: bool) -> None:
+        """Note that a command was accepted and the shower should follow it."""
+        self._pending_command[shower_id] = (on, time.monotonic() + COMMAND_GRACE)
+
+    def _settle(self, shower_id: int, data: dict) -> dict:
+        """Remove on/off flags that contradict a command still taking effect.
+
+        Only the flags are dropped. Everything else in the update is current
+        and is kept. A running shower reports its on/off state in every message
+        and an idle one in every heartbeat, so if a command did not take effect
+        the truth comes through as soon as the grace period is over.
+        """
+        pending = self._pending_command.get(shower_id)
+        if pending is None:
+            return data
+        expected, deadline = pending
+        if time.monotonic() >= deadline:
+            del self._pending_command[shower_id]
+            return data
+
+        if KEY_LIVE_ON_OFF in data and (data[KEY_LIVE_ON_OFF] == "1") == expected:
+            # The shower has caught up, so there is nothing left to wait for.
+            del self._pending_command[shower_id]
+            return data
+
+        return {
+            key: value
+            for key, value in data.items()
+            if key not in (KEY_LIVE_ON_OFF, KEY_REQUEST_ON_OFF)
+            or (value == "1") == expected
+        }
+
     async def async_start_shower(self, shower_id: int) -> None:
         """Start the shower with the current settings."""
         outlet_id = self.outlet_id(shower_id)
@@ -301,6 +345,7 @@ class AqualisaCoordinator:
             )
         except API_ERRORS as err:
             raise HomeAssistantError(f"Failed to turn on the shower: {err}") from err
+        self._expect(shower_id, True)
 
     async def async_stop_shower(self, shower_id: int) -> None:
         """Stop the shower."""
@@ -308,6 +353,7 @@ class AqualisaCoordinator:
             await self.api.stop_shower(shower_id)
         except API_ERRORS as err:
             raise HomeAssistantError(f"Failed to turn off the shower: {err}") from err
+        self._expect(shower_id, False)
 
     async def async_update_shower(self, shower_id: int) -> None:
         """Apply the current temperature, flow and outlet to a running shower."""
@@ -363,11 +409,13 @@ class AqualisaCoordinator:
 
         # Update shower live data
         if shower_id in self.showers:
-            self.showers[shower_id].setdefault("_live", {}).update(parsed)
             self._adopt_requested(shower_id, parsed)
+        update = self._settle(shower_id, parsed)
+        if shower_id in self.showers:
+            self.showers[shower_id].setdefault("_live", {}).update(update)
 
         # Notify entities
-        async_dispatcher_send(self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}", parsed)
+        async_dispatcher_send(self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}", update)
 
     def _on_credentials_updated(self, credentials: dict) -> None:
         """Handle FCM credentials update."""
