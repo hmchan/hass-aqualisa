@@ -62,4 +62,17 @@ SOURCE_POLL = "poll"
 AUTH_ERROR_CODES = frozenset({
     "username_or_password_incorrect",
     "account_locked",
+    "user_not_found",
 })
+
+# appliancesmodule/view reports lastSeen as a wall-clock time with no offset,
+# and it is UK time whatever timezone Home Assistant runs in. Interpreting it in
+# the host's zone, as the official app does, is only right for a host in the UK.
+API_TIMEZONE = "Europe/London"
+
+# A shower checks in roughly every half hour. This is the limit the official app
+# uses before calling one offline.
+ONLINE_TIMEOUT = 1980  # seconds
+
+# Shown by the temperature state sensor while the shower is not running.
+TEMP_STATE_IDLE = "Idle"

@@ -1,7 +1,5 @@
 """Sensor platform for Aqualisa shower."""
 
-import logging
-
 from homeassistant.components.sensor import SensorEntity, SensorDeviceClass, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTemperature, UnitOfTime
@@ -15,17 +13,12 @@ from .const import (
     KEY_LIVE_AT_TEMPERATURE,
     KEY_LIVE_FLOW,
     KEY_LIVE_ON_OFF,
-    KEY_LIVE_OUTLET,
     KEY_LIVE_TEMPERATURE,
     KEY_LIVE_TIME_RUN,
-    KEY_REQUEST_FLOW,
     KEY_REQUEST_TEMPERATURE,
-    KEY_USAGE_AVG_TEMP,
-    KEY_USAGE_RUN_TIME,
+    TEMP_STATE_IDLE,
 )
 from .coordinator import SIGNAL_SHOWER_UPDATE, AqualisaCoordinator
-
-_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -161,37 +154,46 @@ class AqualisaRunTimeSensor(AqualisaSensorBase):
 
 
 class AqualisaTemperatureStateSensor(AqualisaSensorBase):
-    """Temperature state (warming/cooling/at temperature)."""
+    """Temperature state (idle/warming/cooling/at temperature)."""
 
     _attr_icon = "mdi:thermometer-check"
 
     def __init__(self, coordinator, shower_id, shower, entry):
         super().__init__(coordinator, shower_id, shower, entry, "temp_state", "Temperature State")
-        self._live_temp: int | None = None
-        self._request_temp: int | None = None
+        self._is_on: bool = False
+        self._live_temp: float | None = None
+        self._request_temp: float | None = None
         self._at_temp: bool = False
 
     @callback
     def _handle_update(self, data: dict) -> None:
         changed = False
+        if KEY_LIVE_ON_OFF in data:
+            self._is_on = data[KEY_LIVE_ON_OFF] == "1"
+            changed = True
         if KEY_LIVE_AT_TEMPERATURE in data:
             self._at_temp = data[KEY_LIVE_AT_TEMPERATURE] == "1"
             changed = True
         if KEY_LIVE_TEMPERATURE in data:
             try:
-                self._live_temp = int(data[KEY_LIVE_TEMPERATURE])
+                self._live_temp = float(data[KEY_LIVE_TEMPERATURE])
                 changed = True
             except (ValueError, TypeError):
                 pass
         if KEY_REQUEST_TEMPERATURE in data:
             try:
-                self._request_temp = int(data[KEY_REQUEST_TEMPERATURE])
+                self._request_temp = float(data[KEY_REQUEST_TEMPERATURE])
                 changed = True
             except (ValueError, TypeError):
                 pass
 
         if changed:
-            if self._at_temp:
+            if not self._is_on:
+                # Comparing the pipe temperature of a shower that is off with
+                # the temperature it was last asked for says nothing useful: it
+                # would read "Warming" indefinitely.
+                self._attr_native_value = TEMP_STATE_IDLE
+            elif self._at_temp:
                 self._attr_native_value = "At Temperature"
             elif self._live_temp is not None and self._request_temp is not None:
                 if self._live_temp < self._request_temp:

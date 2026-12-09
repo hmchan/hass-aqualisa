@@ -6,6 +6,10 @@
 
 A Home Assistant custom integration for [Aqualisa](https://www.aqualisa.co.uk/) digital smart showers. Control your shower and receive real-time status updates via Firebase Cloud Messaging push notifications, with a slow REST poll as a safety net.
 
+## Requirements
+
+Home Assistant **2026.11** or newer.
+
 ## Supported Devices
 
 Any Aqualisa smart shower that works with the official Aqualisa app, including:
@@ -23,21 +27,31 @@ Any Aqualisa smart shower that works with the official Aqualisa app, including:
 | **Switch** | Shower | Simple on/off control |
 | **Water Heater** | Shower | Full control with target temperature and operation mode |
 | **Sensor** | Live Temperature | Current water temperature (°C) |
-| **Sensor** | Target Temperature | Requested temperature (°C) |
+| **Sensor** | Target Temperature | Temperature the shower was last asked for (°C) |
 | **Sensor** | Flow Rate | Current flow rate (Min/Med/Max) |
 | **Sensor** | Running Time | Elapsed running time (seconds) |
-| **Sensor** | Temperature State | Warming / Cooling / At Temperature |
+| **Sensor** | Temperature State | Idle / Warming / Cooling / At Temperature |
 | **Binary Sensor** | Online | Shower connectivity status |
 | **Binary Sensor** | Running | Whether the shower is currently running |
-| **Select** | Flow Rate | Choose flow rate: Min, Med, or Max |
-| **Select** | Outlet | Choose outlet (if multiple outlets are configured) |
-| **Number** | Max Duration | Maximum shower duration (60–3600 seconds) |
+| **Select** | Flow Rate | Flow rate for the next start: Min, Med, or Max |
+| **Select** | Outlet | Outlet for the next start (if multiple outlets are configured) |
+| **Number** | Max Duration | Maximum duration of a shower started from Home Assistant (60–3600 seconds) |
 
 ### Real-Time Updates
 
 This integration uses **Firebase Cloud Messaging (FCM)** to receive push notifications directly from the Aqualisa cloud. Entity states update instantly when the shower is operated from any source — the physical controls, the Aqualisa app, or Home Assistant itself.
 
 Push is the primary path, but the integration also refreshes over REST every 5 minutes. That way a push connection that stops delivering degrades to slow updates rather than leaving every entity frozen at its last known value. Entities are also seeded from the API on startup, so they show real values immediately instead of `unknown` until the shower is next used.
+
+### Start Settings
+
+The water heater's target temperature, the two selects and the max duration number together describe what the **next start** will ask for. The switch and the water heater entity both start the shower with exactly those values, so it makes no difference which one you use.
+
+- On startup they take the values the shower was last used with. Max duration is remembered across restarts.
+- While the shower is running they follow it, so a change made at the shower's own controls or in the Aqualisa app shows up here.
+- While it is off they are yours: nothing overwrites a value you have chosen for next time.
+
+Changing the target temperature while the shower is running applies immediately. Changing the flow rate or outlet while it is running only takes effect at the next start.
 
 ### Multi-Factor Authentication
 
@@ -136,10 +150,13 @@ logger:
 `FCM update for shower` means a push arrived and was applied. `Skipping undecryptable push message` means a message could not be decrypted; it is acked and dropped rather than being allowed to take the connection down with it.
 
 ### Network errors at startup
-Transient network errors during startup are handled automatically with up to 10 retries with exponential backoff.
+If Aqualisa cannot be reached while Home Assistant is starting, the integration reports "not ready" and Home Assistant retries it automatically, backing off between attempts. Individual requests are kept short: three attempts within a few seconds, each with a 10 second timeout.
+
+### A command fails
+Turning the shower on or off, or changing its temperature, is attempted exactly once and gives up after 20 seconds. It is deliberately never retried, because a retried command could start the shower long after you asked for it. If one fails you get an error message and can simply try again.
 
 ### Token expiry
-If your session expires, the integration will attempt to re-authenticate using stored credentials. If this fails, you may need to reconfigure the integration.
+Sessions are renewed automatically using the stored credentials. If Aqualisa rejects those credentials, or the account needs an MFA code, Home Assistant shows a re-authentication prompt. A temporary Aqualisa outage does not.
 
 ## License
 

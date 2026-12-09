@@ -2,24 +2,30 @@
 
 import asyncio
 import logging
+import time
 import uuid
 from datetime import datetime, timedelta
 
 from firebase_messaging import FcmPushClient, FcmRegisterConfig, FcmPushClientConfig
 
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 
-from .api import AqualisaApi
+from .api import API_ERRORS, AqualisaApi, AqualisaApiError
 from .const import (
     DOMAIN,
+    DURATION_DEFAULT,
     FCM_API_KEY,
     FCM_APP_ID,
     FCM_PROJECT_ID,
     FCM_SENDER_ID,
+    FLOW_MAX,
+    FLOW_NAMES,
     KEY_APPLIANCES_ID,
     KEY_LIVE_AT_TEMPERATURE,
     KEY_LIVE_FLOW,
@@ -38,6 +44,9 @@ from .const import (
     KEY_USAGE_RUN_TIME,
     SOURCE_POLL,
     SOURCE_PUSH,
+    TEMP_DEFAULT,
+    TEMP_MAX,
+    TEMP_MIN,
 )
 from .fcm_patch import apply_fcm_header_fix, apply_fcm_padding_patch
 
@@ -92,19 +101,34 @@ def normalise_live(shower: dict) -> dict:
     return live
 
 
+def is_requested_on(data: dict) -> bool:
+    """True when an update describes a shower that is running or being started."""
+    return data.get(KEY_LIVE_ON_OFF) == "1" or data.get(KEY_REQUEST_ON_OFF) == "1"
+
+
 class AqualisaCoordinator:
     """Coordinates data for all Aqualisa showers."""
 
-    def __init__(self, hass: HomeAssistant, api: AqualisaApi):
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, api: AqualisaApi):
         self.hass = hass
+        self.entry = entry
         self.api = api
         self.showers: dict[int, dict] = {}  # shower_id -> shower data
-        # Shared settings per shower (written by select/number, read by water_heater)
-        self.shower_settings: dict[int, dict] = {}  # shower_id -> {flow, outlet_id, duration}
+        # What the next start will ask for, per shower: temperature, flow,
+        # outlet_id and duration. This is the single source of truth. Entities
+        # write it when the user changes something and render from it, so what
+        # is displayed is always what a start will actually request.
+        self.shower_settings: dict[int, dict] = {}
+        self._seeded: set[int] = set()
+        self._last_push: dict[int, float] = {}  # shower_id -> monotonic time
+        self._poll_failing: bool = False
         self._fcm_client: FcmPushClient | None = None
         self._fcm_credentials: dict | None = None
         self._installation_id: str = str(uuid.uuid4())
+        self._fcm_token: str | None = None
         self._registered_token: str | None = None
+        self._register_retry_at: float = 0
+        self._register_retry_delay: float = FCM_WATCHDOG_INTERVAL
         self._watchdog_task: asyncio.Task | None = None
         self._unsub_poll = None
         self._shutting_down: bool = False
@@ -122,35 +146,183 @@ class AqualisaCoordinator:
         # The watchdog performs the initial start and then supervises it. Starting
         # FCM here would block config entry setup for minutes when the network is
         # down, since startup retries back off up to 60s each.
-        self._watchdog_task = asyncio.create_task(self._async_fcm_watchdog())
+        self._watchdog_task = self.entry.async_create_background_task(
+            self.hass, self._async_fcm_watchdog(), f"{DOMAIN}_fcm_watchdog"
+        )
         self._unsub_poll = async_track_time_interval(self.hass, self._async_poll, POLL_INTERVAL)
+
+    # ----- shower data -----
 
     async def async_refresh(self) -> None:
         """Fetch all shower data from the API."""
         showers = await self.api.get_all_showers()
         for shower in showers:
             shower_id = shower.get("appliancesId") or shower.get("id")
-            if shower_id:
-                shower["_live"] = normalise_live(shower)
-                self.showers[shower_id] = shower
+            if not shower_id:
+                continue
+            live = normalise_live(shower)
+            previous = self.showers.get(shower_id)
+            if previous and self._push_is_fresh(shower_id):
+                # Push is evidently working and is more current than this.
+                live = previous.get("_live") or live
+            shower["_live"] = live
+            self.showers[shower_id] = shower
+            if shower_id not in self._seeded:
+                # Start from the values the shower was last used with, rather
+                # than fixed defaults.
+                self._seeded.add(shower_id)
+                self._adopt_requested(shower_id, live, seed=True)
         _LOGGER.debug("Refreshed %d showers", len(self.showers))
 
     def live_state(self, shower_id: int) -> dict | None:
         """Last known live state for a shower, in push message form."""
         return (self.showers.get(shower_id) or {}).get("_live") or None
 
+    def _push_is_fresh(self, shower_id: int) -> bool:
+        """True when a push for this shower arrived within the last poll interval."""
+        last = self._last_push.get(shower_id)
+        return last is not None and time.monotonic() - last < POLL_INTERVAL.total_seconds()
+
     async def _async_poll(self, _now=None) -> None:
         """Refresh over REST and push the result to entities."""
         try:
             await self.async_refresh()
-        except Exception:
-            _LOGGER.warning("Scheduled Aqualisa refresh failed", exc_info=True)
+        except Exception as err:  # noqa: BLE001 - a failed poll must never escape
+            self._poll_failed(err)
             return
 
+        if self._poll_failing:
+            self._poll_failing = False
+            _LOGGER.info("Aqualisa cloud is reachable again")
+
         for shower_id in self.showers:
+            # The poll is a fallback. While pushes are arriving it has nothing
+            # to add, and the cloud's stored record can lag a running shower.
+            if self._push_is_fresh(shower_id):
+                continue
             live = self.live_state(shower_id)
             if live:
+                self._adopt_requested(shower_id, live)
                 async_dispatcher_send(self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}", live)
+
+    def _poll_failed(self, err: Exception) -> None:
+        """Log a poll failure once, not on every attempt of an outage."""
+        if isinstance(err, AqualisaApiError) and err.is_auth_failure:
+            if not self._poll_failing:
+                _LOGGER.error(
+                    "Aqualisa no longer accepts the stored credentials: %s", err
+                )
+            # Does nothing if a reauth flow is already in progress.
+            self.entry.async_start_reauth(self.hass)
+        elif self._poll_failing:
+            _LOGGER.debug("Aqualisa refresh still failing: %s", err)
+        elif isinstance(err, API_ERRORS):
+            _LOGGER.warning(
+                "Aqualisa refresh failed, will keep trying: %s",
+                str(err) or type(err).__name__,
+            )
+        else:
+            _LOGGER.exception("Unexpected error refreshing Aqualisa data")
+        self._poll_failing = True
+
+    # ----- settings for the next start -----
+
+    def settings(self, shower_id: int) -> dict:
+        """The mutable settings dict for a shower."""
+        return self.shower_settings.setdefault(shower_id, {})
+
+    def outlets(self, shower_id: int) -> list[dict]:
+        return (self.showers.get(shower_id) or {}).get("outlets") or []
+
+    def outlet_id(self, shower_id: int) -> int | None:
+        """The outlet a start will use: the selected one, else the first."""
+        selected = self.shower_settings.get(shower_id, {}).get("outlet_id")
+        if selected is not None:
+            return selected
+        outlets = self.outlets(shower_id)
+        return outlets[0].get("outletsId") if outlets else None
+
+    def target_temperature(self, shower_id: int) -> float:
+        return self.shower_settings.get(shower_id, {}).get("temperature", float(TEMP_DEFAULT))
+
+    def flow(self, shower_id: int) -> int:
+        return self.shower_settings.get(shower_id, {}).get("flow", FLOW_MAX)
+
+    def duration(self, shower_id: int) -> int:
+        return self.shower_settings.get(shower_id, {}).get("duration", DURATION_DEFAULT)
+
+    def _adopt_requested(self, shower_id: int, data: dict, *, seed: bool = False) -> None:
+        """Take the device's requested values as the settings, when they are current.
+
+        The request_* fields describe what the shower was last asked to do. They
+        are only current while it is running or being started. Once it is off
+        they are history, and adopting them would silently undo a temperature or
+        flow the user has just chosen for the next shower. So they are taken
+        while the shower is on, and once at startup as sensible initial values.
+        """
+        if shower_id not in self.showers or not (seed or is_requested_on(data)):
+            return
+        settings = self.settings(shower_id)
+
+        try:
+            temperature = float(data[KEY_REQUEST_TEMPERATURE])
+            if TEMP_MIN <= temperature <= TEMP_MAX:
+                settings["temperature"] = temperature
+        except (KeyError, ValueError, TypeError):
+            pass
+
+        try:
+            flow = int(data[KEY_REQUEST_FLOW])
+            if flow in FLOW_NAMES:
+                settings["flow"] = flow
+        except (KeyError, ValueError, TypeError):
+            pass
+
+        try:
+            order = int(data[KEY_REQUEST_OUTLET])
+            for outlet in self.outlets(shower_id):
+                if outlet.get("orderNumber") == order and outlet.get("outletsId") is not None:
+                    settings["outlet_id"] = outlet["outletsId"]
+                    break
+        except (KeyError, ValueError, TypeError):
+            pass
+
+    # ----- control -----
+
+    async def async_start_shower(self, shower_id: int) -> None:
+        """Start the shower with the current settings."""
+        outlet_id = self.outlet_id(shower_id)
+        if outlet_id is None:
+            raise HomeAssistantError(f"No outlet is configured for shower {shower_id}")
+        try:
+            await self.api.start_shower(
+                shower_id, outlet_id, self.flow(shower_id),
+                self.target_temperature(shower_id), self.duration(shower_id),
+            )
+        except API_ERRORS as err:
+            raise HomeAssistantError(f"Failed to turn on the shower: {err}") from err
+
+    async def async_stop_shower(self, shower_id: int) -> None:
+        """Stop the shower."""
+        try:
+            await self.api.stop_shower(shower_id)
+        except API_ERRORS as err:
+            raise HomeAssistantError(f"Failed to turn off the shower: {err}") from err
+
+    async def async_update_shower(self, shower_id: int) -> None:
+        """Apply the current temperature, flow and outlet to a running shower."""
+        outlet_id = self.outlet_id(shower_id)
+        if outlet_id is None:
+            raise HomeAssistantError(f"No outlet is configured for shower {shower_id}")
+        try:
+            await self.api.update_shower(
+                shower_id, outlet_id, self.flow(shower_id),
+                self.target_temperature(shower_id),
+            )
+        except API_ERRORS as err:
+            raise HomeAssistantError(f"Failed to update the shower: {err}") from err
+
+    # ----- push -----
 
     def _on_notification(self, notification: dict, persistent_id: str, obj=None) -> None:
         """Handle incoming FCM notification."""
@@ -167,6 +339,11 @@ class AqualisaCoordinator:
         if not shower_id_str:
             _LOGGER.debug("No appliancesId in FCM message: %s", parsed)
             return
+        try:
+            shower_id = int(shower_id_str)
+        except (ValueError, TypeError):
+            _LOGGER.debug("Unusable appliancesId in FCM message: %s", parsed)
+            return
 
         # Check timestamp freshness (discard if >15s old)
         ts = parsed.get(KEY_TIMESTAMP)
@@ -180,15 +357,14 @@ class AqualisaCoordinator:
             except (ValueError, TypeError):
                 pass
 
-        shower_id = int(shower_id_str)
         parsed[KEY_SOURCE] = SOURCE_PUSH
         _LOGGER.info("FCM update for shower %d: %s", shower_id, parsed)
+        self._last_push[shower_id] = time.monotonic()
 
         # Update shower live data
         if shower_id in self.showers:
-            if "_live" not in self.showers[shower_id]:
-                self.showers[shower_id]["_live"] = {}
-            self.showers[shower_id]["_live"].update(parsed)
+            self.showers[shower_id].setdefault("_live", {}).update(parsed)
+            self._adopt_requested(shower_id, parsed)
 
         # Notify entities
         async_dispatcher_send(self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}", parsed)
@@ -204,6 +380,31 @@ class AqualisaCoordinator:
                 "installation_id": self._installation_id,
             })
         )
+
+    async def _async_register_push(self) -> None:
+        """Tell Aqualisa where to send pushes, if it does not already know.
+
+        Only when the token actually changes: the watchdog restarts the client
+        on every failure and re-posting an unchanged token each time is noise.
+        A registration that failed is retried by the watchdog, since without it
+        the listener runs but never receives anything.
+        """
+        if not self._fcm_token or self._fcm_token == self._registered_token:
+            return
+        try:
+            result = await self.api.register_push(self._installation_id, self._fcm_token)
+        except Exception:  # noqa: BLE001 - registration must not stop the listener
+            _LOGGER.warning("Failed to register push token with Aqualisa", exc_info=True)
+            result = None
+
+        if result:
+            self._registered_token = self._fcm_token
+            self._register_retry_delay = FCM_WATCHDOG_INTERVAL
+        else:
+            self._register_retry_at = time.monotonic() + self._register_retry_delay
+            self._register_retry_delay = min(
+                self._register_retry_delay * 2, FCM_WATCHDOG_MAX_INTERVAL
+            )
 
     async def _async_start_fcm(self) -> bool:
         """Start FCM push notification listener with retries."""
@@ -240,17 +441,10 @@ class AqualisaCoordinator:
                 _LOGGER.info("Starting Aqualisa FCM push client (attempt %d)...", attempt + 1)
                 fcm_token = await self._fcm_client.checkin_or_register()
 
-                # Register the push token with Aqualisa only when it actually
-                # changes. The watchdog restarts the client on every failure and
-                # re-posting an unchanged token on each cycle is pure noise.
                 if fcm_token:
                     _LOGGER.info("FCM checkin/register complete, token: %s...", fcm_token[:20])
-                    if fcm_token != self._registered_token:
-                        try:
-                            await self.api.register_push(self._installation_id, fcm_token)
-                            self._registered_token = fcm_token
-                        except Exception:
-                            _LOGGER.exception("Failed to register push token with Aqualisa")
+                    self._fcm_token = fcm_token
+                    await self._async_register_push()
                 else:
                     _LOGGER.error("Could not obtain push token - live updates will not work")
 
@@ -258,7 +452,7 @@ class AqualisaCoordinator:
                 _LOGGER.info("Aqualisa FCM listener started")
                 return True
 
-            except Exception:
+            except Exception:  # noqa: BLE001 - any startup failure is retried
                 delay = min(2 ** attempt, 60)
                 _LOGGER.warning(
                     "FCM startup failed (attempt %d/%d), retrying in %ds",
@@ -281,6 +475,11 @@ class AqualisaCoordinator:
 
             if self._fcm_client is not None and self._fcm_client.is_started():
                 interval = FCM_WATCHDOG_INTERVAL
+                if (
+                    self._fcm_token != self._registered_token
+                    and time.monotonic() >= self._register_retry_at
+                ):
+                    await self._async_register_push()
                 continue
 
             # Back off while it keeps dying. A client that fails repeatedly is
@@ -293,7 +492,7 @@ class AqualisaCoordinator:
             if self._fcm_client is not None:
                 try:
                     await self._fcm_client.stop()
-                except Exception:
+                except Exception:  # noqa: BLE001 - it is already dead
                     pass
                 self._fcm_client = None
             await self._async_start_fcm()
@@ -307,7 +506,8 @@ class AqualisaCoordinator:
             # Check for nested message/body
             msg = raw.get("message", "") or raw.get("body", "")
             if isinstance(msg, dict):
-                return msg
+                # Entities compare against strings, as the flat form delivers.
+                return {k: str(v) for k, v in msg.items()}
             if isinstance(msg, str) and msg:
                 raw = msg
             else:

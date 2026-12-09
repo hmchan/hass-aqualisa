@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import AqualisaApi
+from .api import AqualisaApi, AqualisaApiError
 from .const import CONF_REGION, DOMAIN
 from .coordinator import AqualisaCoordinator
 
@@ -23,16 +23,29 @@ PLATFORMS = [Platform.WATER_HEATER, Platform.SENSOR, Platform.SELECT, Platform.N
 CONNECTION_ERRORS = (OSError, aiohttp.ClientError)
 
 
+def _backfill_unique_id(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Give an entry created before unique ids were set its unique id.
+
+    Without one the same account could be added a second time. Skipped if
+    another entry already holds the id, which can only mean the account was
+    added twice before this protection existed.
+    """
+    username = entry.data.get(CONF_USERNAME)
+    if entry.unique_id is not None or not username:
+        return
+    unique_id = username.strip().lower()
+    if hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, unique_id):
+        _LOGGER.warning(
+            "The Aqualisa account %s is configured more than once; remove the duplicate entry",
+            username,
+        )
+        return
+    hass.config_entries.async_update_entry(entry, unique_id=unique_id)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Aqualisa from a config entry."""
-    from .api import AqualisaApiError
-
-    # Entries created before unique ids were set have none, which would let the
-    # same account be added a second time. Backfill it from the username.
-    if entry.unique_id is None and entry.data.get(CONF_USERNAME):
-        hass.config_entries.async_update_entry(
-            entry, unique_id=entry.data[CONF_USERNAME].strip().lower()
-        )
+    _backfill_unique_id(hass, entry)
 
     session = async_get_clientsession(hass)
     api = AqualisaApi(session, entry.data.get(CONF_REGION, "uk"))
@@ -62,10 +75,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Clear stale tokens before re-login attempt
             api.clear_tokens()
             await api.login(entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD])
-            if not api.access_token:
-                # Login returned MFA challenge — can't auto-re-login
-                _LOGGER.error("Aqualisa login requires MFA, please reconfigure the integration")
-                raise ConfigEntryAuthFailed("Login requires MFA verification")
         except AqualisaApiError as err:
             # Only bad credentials should prompt the user to reauthenticate. A
             # server-side or transient failure must not, or every Aqualisa
@@ -75,11 +84,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise ConfigEntryNotReady(f"Aqualisa login failed: {err}") from err
         except CONNECTION_ERRORS as err:
             raise ConfigEntryNotReady(f"Could not reach Aqualisa: {err}") from err
+        if not api.access_token:
+            # Login returned an MFA challenge, which needs the user.
+            raise ConfigEntryAuthFailed("Login requires MFA verification")
 
     # Store credentials for re-login on token expiry
     api.set_relogin_credentials(entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD])
 
-    coordinator = AqualisaCoordinator(hass, api)
+    coordinator = AqualisaCoordinator(hass, entry, api)
     try:
         await coordinator.async_setup()
     except CONNECTION_ERRORS as err:
@@ -91,18 +103,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except Exception:
+        # Do not leave the poller and the push listener running for an entry
+        # that did not finish setting up.
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        await coordinator.async_shutdown()
+        raise
 
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload Aqualisa config entry."""
-    coordinator: AqualisaCoordinator = hass.data[DOMAIN][entry.entry_id]
-    await coordinator.async_shutdown()
-
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
+        coordinator: AqualisaCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
+        await coordinator.async_shutdown()
 
     return unload_ok

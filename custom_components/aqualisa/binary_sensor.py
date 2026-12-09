@@ -1,19 +1,44 @@
 """Binary sensor platform for Aqualisa shower."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, KEY_LIVE_ON_OFF, KEY_SOURCE, SOURCE_POLL
+from .const import (
+    API_TIMEZONE,
+    DOMAIN,
+    KEY_LIVE_ON_OFF,
+    KEY_SOURCE,
+    ONLINE_TIMEOUT,
+    SOURCE_POLL,
+)
 from .coordinator import SIGNAL_SHOWER_UPDATE, AqualisaCoordinator
 
-# A shower checks in roughly every half hour; allow a little over that before
-# calling it offline.
-ONLINE_TIMEOUT = 1980
+# Resolved once at import, which Home Assistant does off the event loop.
+_API_TZ = dt_util.get_time_zone(API_TIMEZONE) or timezone.utc
+
+
+def seconds_since(last_seen: str | None) -> float | None:
+    """Seconds since an API lastSeen timestamp, or None if it cannot be read.
+
+    lastSeen arrives with no UTC offset and is in UK time, so it is read as
+    such rather than in whatever zone Home Assistant happens to be configured
+    for. A value that does carry an offset is taken at its word.
+    """
+    if not last_seen:
+        return None
+    try:
+        seen = datetime.fromisoformat(last_seen.replace("Z", "+00:00"))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=_API_TZ)
+    return (dt_util.utcnow() - seen).total_seconds()
 
 
 async def async_setup_entry(
@@ -52,22 +77,10 @@ class AqualisaOnlineSensor(BinarySensorEntity):
 
         Read through the coordinator rather than the dict captured at
         construction, since a refresh replaces the stored shower payload.
-
-        Note that appliancesmodule/view returns lastSeen without a timezone
-        (unlike push messages, which are UTC with a Z suffix). It is UK local
-        time, so the naive comparison below is correct as long as Home
-        Assistant runs in UK time.
         """
         shower = self._coordinator.showers.get(self._shower_id) or self._shower
-        last_seen = shower.get("lastSeen")
-        if not last_seen:
-            return None
-        try:
-            dt = datetime.fromisoformat(last_seen.replace("Z", "+00:00"))
-            age = (datetime.now(dt.tzinfo) - dt).total_seconds()
-        except (ValueError, TypeError):
-            return None
-        return age < ONLINE_TIMEOUT
+        age = seconds_since(shower.get("lastSeen"))
+        return None if age is None else age < ONLINE_TIMEOUT
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(

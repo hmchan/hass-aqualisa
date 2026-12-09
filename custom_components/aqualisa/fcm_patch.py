@@ -21,6 +21,7 @@ library log a decrypt failure and move on, so the message is acked and never
 redelivered.
 """
 
+import inspect
 import logging
 import string
 
@@ -40,6 +41,35 @@ _INTERESTING_HEADERS = ("crypto-key", "encryption", "content-encoding", "subtype
 # client down -- and since the message is never acked it is redelivered on
 # every reconnect, wedging the client permanently.
 _REQUIRED_HEADERS = ("crypto-key", "encryption", "subtype")
+
+
+# The patches below wrap private library functions and call the originals
+# positionally. If a release changes those signatures the wrappers would fail on
+# every message and, since they are written never to raise, report every push as
+# undecryptable. Refuse to patch a shape we do not recognise instead.
+_DECRYPT_PARAMS = ("credentials", "crypto_key_str", "salt_str", "raw_data")
+_APP_DATA_PARAMS = ("self", "p", "key", "do_not_raise")
+_warned: set[str] = set()
+
+
+def _signature_matches(func, expected: tuple[str, ...]) -> bool:
+    """True when func still takes the parameters the wrapper passes it."""
+    try:
+        params = tuple(inspect.signature(func).parameters)
+    except (TypeError, ValueError):
+        return False
+    return params[: len(expected)] == expected
+
+
+def _warn_once(name: str) -> None:
+    if name not in _warned:
+        _warned.add(name)
+        _LOGGER.warning(
+            "firebase-messaging's %s has changed shape, so the Aqualisa workaround "
+            "for it is not being applied. Push updates may fail if the library "
+            "has not fixed the underlying bug itself",
+            name,
+        )
 
 
 def _pad(value: str) -> str:
@@ -77,6 +107,9 @@ def apply_fcm_padding_patch() -> None:
 
     original = getattr(raw, "__func__", raw)
     if getattr(original, _PATCH_FLAG, False):
+        return
+    if not _signature_matches(original, _DECRYPT_PARAMS):
+        _warn_once("_decrypt_raw_data")
         return
 
     def _decrypt_raw_data(credentials, crypto_key_str, salt_str, raw_data):
@@ -142,6 +175,9 @@ def apply_fcm_header_fix() -> None:
 
     original = FcmPushClient.__dict__.get("_app_data_by_key")
     if original is None or getattr(original, _LOG_FLAG, False):
+        return
+    if not _signature_matches(original, _APP_DATA_PARAMS):
+        _warn_once("_app_data_by_key")
         return
 
     wanted = {"crypto-key": "dh", "encryption": "salt"}

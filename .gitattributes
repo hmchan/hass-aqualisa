@@ -1,0 +1,6 @@
+# Store and check out text as LF everywhere, whatever core.autocrlf says on the
+# machine doing the commit. The integration is deployed to Linux, and mixed
+# line endings turned small edits into whole-file diffs.
+* text=auto eol=lf
+
+*.png binary
