@@ -196,7 +196,10 @@ class AqualisaRunTimeSensor(AqualisaSensorBase):
             self._is_running = data[KEY_LIVE_ON_OFF] == "1"
             changed = True
             if self._is_running and not was_running:
-                self._anchor_monotonic = time.monotonic()
+                # Reset previous shower's duration so a new shower starts from 0 (or server's live_time_run).
+                self._base_seconds = 0
+                self._anchor_monotonic = None
+                self._attr_native_value = 0
         if KEY_LIVE_TIME_RUN in data:
             try:
                 reported = int(float(data[KEY_LIVE_TIME_RUN]))

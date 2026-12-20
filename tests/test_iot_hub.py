@@ -80,6 +80,18 @@ class TestIoTHub(unittest.TestCase):
         self.assertIsNone(iot_hub.parse_iot_payload(b"not-json"))
         self.assertIsNone(iot_hub.parse_iot_payload(b"[1, 2, 3]"))
 
+    def test_parse_iot_payload_nested_and_pipe_delimited(self) -> None:
+        nested = b'{"data": {"appliancesId": 4815, "live_at_temperature": 1}}'
+        self.assertEqual(
+            iot_hub.parse_iot_payload(nested),
+            {"appliancesId": "4815", "live_at_temperature": "1"},
+        )
+        piped = b"<appliancesId>:<4815>|<live_at_temperature>:<1>|<live_temperature>:<39>"
+        self.assertEqual(
+            iot_hub.parse_iot_payload(piped),
+            {"appliancesId": "4815", "live_at_temperature": "1", "live_temperature": "39"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

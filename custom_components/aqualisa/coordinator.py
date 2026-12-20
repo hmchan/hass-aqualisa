@@ -352,6 +352,7 @@ class AqualisaCoordinator:
                     continue
 
                 live = normalise_live(details)
+                _LOGGER.debug("Active poll v2 view for shower %d: %s", shower_id, live)
                 if not live:
                     continue
                 was_running = (

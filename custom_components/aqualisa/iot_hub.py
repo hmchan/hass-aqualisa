@@ -92,10 +92,32 @@ def parse_iot_payload(raw_bytes: bytes) -> dict[str, str] | None:
     try:
         decoded = json.loads(text)
     except ValueError:
-        return None
-    if not isinstance(decoded, dict):
-        return None
-    return {str(k): str(v) for k, v in decoded.items() if v is not None}
+        decoded = None
+
+    if isinstance(decoded, dict):
+        # Unwrap common nested envelopes if present.
+        for nested_key in ("data", "body", "message"):
+            nested = decoded.get(nested_key)
+            if isinstance(nested, dict):
+                decoded = nested
+                break
+            if isinstance(nested, str) and "|" in nested:
+                text = nested
+                decoded = None
+                break
+        if isinstance(decoded, dict):
+            return {str(k): str(v) for k, v in decoded.items() if v is not None}
+
+    if "|" in text:
+        result: dict[str, str] = {}
+        for part in text.split("|"):
+            cleaned = part.replace(">:<", "|").replace("<", "").replace(">", "")
+            segments = cleaned.split("|") if "|" in cleaned else cleaned.split(":", 1)
+            if len(segments) == 2 and segments[0] and segments[1]:
+                result[segments[0].strip()] = segments[1].strip()
+        return result or None
+
+    return None
 
 
 class AqualisaIoTHubClient:
@@ -160,11 +182,17 @@ class AqualisaIoTHubClient:
                 _LOGGER.warning("Disconnected from Aqualisa Azure IoT Hub (%s)", args)
 
         def _on_message(_cl, _userdata, msg):
-            parsed = parse_iot_payload(msg.payload)
-            if not parsed:
-                _LOGGER.debug("Ignoring non-JSON IoT Hub message: %r", msg.payload[:200])
-                return
-            self._loop.call_soon_threadsafe(self._on_message, parsed)
+            try:
+                _LOGGER.debug(
+                    "IoT Hub raw message on %s: %r", msg.topic, msg.payload[:400]
+                )
+                parsed = parse_iot_payload(msg.payload)
+                if not parsed:
+                    _LOGGER.warning("Unparsed IoT Hub message: %r", msg.payload[:200])
+                    return
+                self._loop.call_soon_threadsafe(self._on_message, parsed)
+            except Exception:  # noqa: BLE001 - paho swallows callback exceptions otherwise
+                _LOGGER.exception("Error handling Aqualisa Azure IoT Hub message")
 
         client.on_connect = _on_connect
         client.on_disconnect = _on_disconnect
