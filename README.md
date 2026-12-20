@@ -54,9 +54,9 @@ The integration queries Aqualisa's v2 usage API (`/api/v2/appuserrole/applianceu
 
 ### Real-Time Updates
 
-This integration uses **Firebase Cloud Messaging (FCM)** to receive push notifications directly from the Aqualisa cloud. Entity states update instantly when the shower is operated from any source — the physical controls, the Aqualisa app, or Home Assistant itself.
+This integration connects directly to **Aqualisa's Azure IoT Hub** (via the v2 virtual controller registration endpoint `/api/v2/appuserrole/controllersmodule/register` over MQTT/TLS, matching the official app) with **Firebase Cloud Messaging (FCM)** kept active as a secondary fallback. Entity states update immediately when the shower is operated from any source — the physical controls, the Aqualisa app, or Home Assistant itself.
 
-Push is the primary path, but the integration also refreshes over REST every 5 minutes. That way a push connection that stops delivering degrades to slow updates rather than leaving every entity frozen at its last known value. Entities are also seeded from the API on startup, so they show real values immediately instead of `unknown` until the shower is next used.
+While a shower is actively running, the integration also polls `/api/v2/appuserrole/appliancesmodule/view` (with `Cache-Control: no-cache`) every 5 seconds and locally ticks the **Running Time** sensor every 5 seconds from the last server-reported value. While idle, it falls back to a 5-minute REST refresh so entities never freeze at stale values, and seeds from the API on startup so sensors show real values immediately instead of `unknown`.
 
 ### Start Settings
 
