@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from firebase_messaging import FcmPushClient, FcmRegisterConfig, FcmPushClientConfig
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -62,10 +62,18 @@ FCM_STARTUP_RETRIES = 10
 FCM_CREDENTIALS_STORAGE_KEY = f"{DOMAIN}_fcm_credentials"
 FCM_CREDENTIALS_STORAGE_VERSION = 1
 
-# Fallback REST poll. Push is still the primary path; this only exists so that a
-# broken push connection degrades to slow updates instead of freezing entities
-# at their last known value indefinitely.
+# Fallback REST poll while idle. Push is still the primary path; this only
+# exists so that a broken push connection degrades to slow updates instead of
+# freezing entities at their last known value indefinitely.
 POLL_INTERVAL = timedelta(minutes=5)
+
+# Aqualisa's cloud does not reliably send FCM pushes as the shower warms up or
+# reaches target temperature (pushes mainly fire on start/stop/control changes).
+# Poll appliancesmodule/view at a short interval ONLY while a shower is running
+# so temperature_state ("Warming" -> "At Temperature"), live_temperature, and
+# live_time_run stay current, and stop immediately when the shower turns off.
+ACTIVE_POLL_INTERVAL = 5  # seconds while a shower is actively running
+ACTIVE_POLL_PUSH_SKIP = 2.0  # seconds to skip poll right after a fresh FCM push
 
 # Cloud usage statistics (v2 API) are synced hourly and shortly after a shower
 # stops so external Long-Term Statistics stay up to date without tight polling.
@@ -151,6 +159,7 @@ class AqualisaCoordinator:
         self._usage_summary: dict[int, dict] = {}
         self._usage_locks: dict[int, asyncio.Lock] = {}
         self._post_shower_sync_unsubs: dict[int, object] = {}
+        self._active_poll_tasks: dict[int, asyncio.Task] = {}
         self._shutting_down: bool = False
         self._credential_store = Store(hass, FCM_CREDENTIALS_STORAGE_VERSION, FCM_CREDENTIALS_STORAGE_KEY)
 
@@ -176,6 +185,10 @@ class AqualisaCoordinator:
         self.entry.async_create_background_task(
             self.hass, self.async_sync_all_usage(), f"{DOMAIN}_usage_initial_sync"
         )
+        # If any shower is already running at startup, start active polling.
+        for shower_id in self.showers:
+            if (self.live_state(shower_id) or {}).get(KEY_LIVE_ON_OFF) == "1":
+                self._start_active_poll(shower_id)
 
     # ----- shower data -----
 
@@ -269,6 +282,7 @@ class AqualisaCoordinator:
         if prev is not None:
             prev()
 
+        @callback
         def _trigger(_now) -> None:
             self._post_shower_sync_unsubs.pop(shower_id, None)
             if not self._shutting_down:
@@ -277,6 +291,79 @@ class AqualisaCoordinator:
         self._post_shower_sync_unsubs[shower_id] = async_call_later(
             self.hass, POST_SHOWER_USAGE_SYNC_DELAY, _trigger
         )
+
+    def _start_active_poll(self, shower_id: int) -> None:
+        """Start fast REST polling for a running shower."""
+        if self._shutting_down:
+            return
+        existing = self._active_poll_tasks.get(shower_id)
+        if existing is not None and not existing.done():
+            return
+        self._active_poll_tasks[shower_id] = self.entry.async_create_background_task(
+            self.hass,
+            self._async_active_poll_loop(shower_id),
+            f"{DOMAIN}_active_poll_{shower_id}",
+        )
+
+    def _stop_active_poll(self, shower_id: int) -> None:
+        """Stop fast REST polling for a shower that is no longer running."""
+        task = self._active_poll_tasks.pop(shower_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _async_active_poll_loop(self, shower_id: int) -> None:
+        """Poll appliancesmodule/view every few seconds while the shower is running."""
+        _LOGGER.debug("Starting active poll loop for shower %d", shower_id)
+        try:
+            while not self._shutting_down:
+                await asyncio.sleep(ACTIVE_POLL_INTERVAL)
+                if self._shutting_down or shower_id not in self.showers:
+                    break
+                current_live = self.live_state(shower_id) or {}
+                if (
+                    current_live.get(KEY_LIVE_ON_OFF) != "1"
+                    and shower_id not in self._pending_command
+                ):
+                    break
+                # Avoid overwriting a brand-new FCM push with an older cloud snapshot.
+                last_push = self._last_push.get(shower_id)
+                if last_push is not None and time.monotonic() - last_push < ACTIVE_POLL_PUSH_SKIP:
+                    continue
+                try:
+                    details = await self.api.view_shower(shower_id)
+                except API_ERRORS as err:
+                    _LOGGER.debug(
+                        "Active poll for shower %d failed: %s",
+                        shower_id,
+                        str(err) or type(err).__name__,
+                    )
+                    continue
+                except Exception:  # noqa: BLE001 - never crash the active poller
+                    _LOGGER.exception("Unexpected error in active poll for shower %d", shower_id)
+                    continue
+
+                live = normalise_live(details)
+                if not live:
+                    continue
+                was_running = (
+                    (self.showers.get(shower_id) or {}).get("_live", {}).get(KEY_LIVE_ON_OFF) == "1"
+                )
+                self._adopt_requested(shower_id, live)
+                update = self._settle(shower_id, live)
+                self.showers[shower_id].setdefault("_live", {}).update(update)
+                async_dispatcher_send(
+                    self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}", update
+                )
+                if update.get(KEY_LIVE_ON_OFF) == "0":
+                    if was_running:
+                        self._schedule_post_shower_usage_sync(shower_id)
+                    break
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self._active_poll_tasks.get(shower_id) is asyncio.current_task():
+                self._active_poll_tasks.pop(shower_id, None)
+            _LOGGER.debug("Stopped active poll loop for shower %d", shower_id)
 
     def _push_is_fresh(self, shower_id: int) -> bool:
         """True when a push for this shower arrived within the last poll interval."""
@@ -303,10 +390,13 @@ class AqualisaCoordinator:
             live = self.live_state(shower_id)
             if live:
                 self._adopt_requested(shower_id, live)
+                settled = self._settle(shower_id, live)
                 async_dispatcher_send(
                     self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}",
-                    self._settle(shower_id, live),
+                    settled,
                 )
+                if settled.get(KEY_LIVE_ON_OFF) == "1":
+                    self._start_active_poll(shower_id)
 
     def _poll_failed(self, err: Exception) -> None:
         """Log a poll failure once, not on every attempt of an outage."""
@@ -437,6 +527,7 @@ class AqualisaCoordinator:
         except API_ERRORS as err:
             raise HomeAssistantError(f"Failed to turn on the shower: {err}") from err
         self._expect(shower_id, True)
+        self._start_active_poll(shower_id)
 
     async def async_stop_shower(self, shower_id: int) -> None:
         """Stop the shower."""
@@ -510,8 +601,12 @@ class AqualisaCoordinator:
         if shower_id in self.showers:
             self.showers[shower_id].setdefault("_live", {}).update(update)
 
-        if was_running and update.get(KEY_LIVE_ON_OFF) == "0":
-            self._schedule_post_shower_usage_sync(shower_id)
+        if update.get(KEY_LIVE_ON_OFF) == "1":
+            self._start_active_poll(shower_id)
+        elif update.get(KEY_LIVE_ON_OFF) == "0":
+            self._stop_active_poll(shower_id)
+            if was_running:
+                self._schedule_post_shower_usage_sync(shower_id)
 
         # Notify entities
         async_dispatcher_send(self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}", update)
@@ -692,6 +787,10 @@ class AqualisaCoordinator:
         for unsub in self._post_shower_sync_unsubs.values():
             unsub()
         self._post_shower_sync_unsubs.clear()
+        for task in self._active_poll_tasks.values():
+            if not task.done():
+                task.cancel()
+        self._active_poll_tasks.clear()
         if self._watchdog_task and not self._watchdog_task.done():
             self._watchdog_task.cancel()
         if self._fcm_client and self._fcm_client.is_started():
