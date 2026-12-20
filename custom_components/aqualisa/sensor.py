@@ -1,11 +1,15 @@
 """Sensor platform for Aqualisa shower."""
 
+from datetime import timedelta
+import time
+
 from homeassistant.components.sensor import SensorEntity, SensorDeviceClass, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTemperature, UnitOfTime, UnitOfVolume
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
 
 from .const import (
     DOMAIN,
@@ -141,22 +145,90 @@ class AqualisaFlowSensor(AqualisaSensorBase):
 
 
 class AqualisaRunTimeSensor(AqualisaSensorBase):
-    """Running time sensor."""
+    """Running time sensor with local elapsed ticking while the shower is on.
 
+    Aqualisa's SmartValve only reports `live_time_run` on state transitions,
+    matching the official app's `ShowerTimerState` which counts up locally from
+    the last server-reported value while running.
+    """
+
+    _attr_device_class = SensorDeviceClass.DURATION
     _attr_native_unit_of_measurement = UnitOfTime.SECONDS
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_icon = "mdi:timer"
 
     def __init__(self, coordinator, shower_id, shower, entry):
         super().__init__(coordinator, shower_id, shower, entry, "run_time", "Running Time")
+        self._is_running: bool = False
+        self._base_seconds: int = 0
+        self._anchor_monotonic: float | None = None
+        self._unsub_tick = None
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._stop_tick()
+
+    def _start_tick(self) -> None:
+        if self._unsub_tick is not None or self.hass is None:
+            return
+        self._unsub_tick = async_track_time_interval(
+            self.hass, self._handle_tick, timedelta(seconds=5)
+        )
+
+    def _stop_tick(self) -> None:
+        if self._unsub_tick is not None:
+            self._unsub_tick()
+            self._unsub_tick = None
+
+    @callback
+    def _handle_tick(self, _now) -> None:
+        if not self._is_running or self._anchor_monotonic is None:
+            self._stop_tick()
+            return
+        elapsed = int(time.monotonic() - self._anchor_monotonic)
+        self._attr_native_value = self._base_seconds + max(0, elapsed)
+        self.async_write_ha_state()
 
     @callback
     def _handle_update(self, data: dict) -> None:
+        changed = False
+        if KEY_LIVE_ON_OFF in data:
+            was_running = self._is_running
+            self._is_running = data[KEY_LIVE_ON_OFF] == "1"
+            changed = True
+            if self._is_running and not was_running:
+                self._anchor_monotonic = time.monotonic()
         if KEY_LIVE_TIME_RUN in data:
             try:
-                self._attr_native_value = int(data[KEY_LIVE_TIME_RUN])
+                reported = int(float(data[KEY_LIVE_TIME_RUN]))
+                if self._is_running:
+                    # Only re-anchor if server reported a newer/higher value or we have no anchor yet.
+                    current = (
+                        self._base_seconds + int(time.monotonic() - self._anchor_monotonic)
+                        if self._anchor_monotonic is not None
+                        else 0
+                    )
+                    if self._anchor_monotonic is None or reported >= current:
+                        self._base_seconds = reported
+                        self._anchor_monotonic = time.monotonic()
+                        self._attr_native_value = reported
+                else:
+                    self._base_seconds = reported
+                    self._attr_native_value = reported
+                changed = True
             except (ValueError, TypeError):
                 pass
+
+        if self._is_running:
+            if self._anchor_monotonic is None:
+                self._anchor_monotonic = time.monotonic()
+                self._attr_native_value = self._base_seconds
+                changed = True
+            self._start_tick()
+        else:
+            self._stop_tick()
+            self._anchor_monotonic = None
+
+        if changed:
             self.async_write_ha_state()
 
 

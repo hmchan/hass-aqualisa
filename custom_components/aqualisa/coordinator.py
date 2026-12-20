@@ -17,6 +17,7 @@ from homeassistant.helpers.event import async_call_later, async_track_time_inter
 from homeassistant.helpers.storage import Store
 
 from .api import API_ERRORS, AqualisaApi, AqualisaApiError
+from .iot_hub import AqualisaIoTHubClient, parse_connection_string
 from .usage_stats import async_sync_shower_usage
 from .const import (
     DOMAIN,
@@ -43,6 +44,7 @@ from .const import (
     KEY_TIMESTAMP,
     KEY_USAGE_AVG_TEMP,
     KEY_USAGE_RUN_TIME,
+    SOURCE_IOTHUB,
     SOURCE_POLL,
     SOURCE_PUSH,
     TEMP_DEFAULT,
@@ -61,6 +63,7 @@ FCM_WATCHDOG_MAX_INTERVAL = 1800  # back off to 30 min while the client keeps dy
 FCM_STARTUP_RETRIES = 10
 FCM_CREDENTIALS_STORAGE_KEY = f"{DOMAIN}_fcm_credentials"
 FCM_CREDENTIALS_STORAGE_VERSION = 1
+IOT_CONTROLLER_STORAGE_VERSION = 1
 
 # Fallback REST poll while idle. Push is still the primary path; this only
 # exists so that a broken push connection degrades to slow updates instead of
@@ -160,11 +163,15 @@ class AqualisaCoordinator:
         self._usage_locks: dict[int, asyncio.Lock] = {}
         self._post_shower_sync_unsubs: dict[int, object] = {}
         self._active_poll_tasks: dict[int, asyncio.Task] = {}
+        self._iot_client: AqualisaIoTHubClient | None = None
+        self._iot_store = Store(
+            hass, IOT_CONTROLLER_STORAGE_VERSION, f"{DOMAIN}_iot_controller_{entry.entry_id}"
+        )
         self._shutting_down: bool = False
         self._credential_store = Store(hass, FCM_CREDENTIALS_STORAGE_VERSION, FCM_CREDENTIALS_STORAGE_KEY)
 
     async def async_setup(self) -> None:
-        """Initial data fetch and FCM setup."""
+        """Initial data fetch, Azure IoT Hub and FCM setup."""
         await self.async_refresh()
         # Restore persisted FCM credentials
         stored = await self._credential_store.async_load()
@@ -172,9 +179,11 @@ class AqualisaCoordinator:
             self._fcm_credentials = stored.get("credentials")
             self._installation_id = stored.get("installation_id", self._installation_id)
             _LOGGER.debug("Restored persisted FCM credentials")
-        # The watchdog performs the initial start and then supervises it. Starting
-        # FCM here would block config entry setup for minutes when the network is
-        # down, since startup retries back off up to 60s each.
+        # Start Azure IoT Hub real-time listener (official v2 app channel) in background
+        self.entry.async_create_background_task(
+            self.hass, self._async_start_iot_hub(), f"{DOMAIN}_iot_hub_startup"
+        )
+        # Keep FCM watchdog as secondary push channel
         self._watchdog_task = self.entry.async_create_background_task(
             self.hass, self._async_fcm_watchdog(), f"{DOMAIN}_fcm_watchdog"
         )
@@ -550,7 +559,60 @@ class AqualisaCoordinator:
         except API_ERRORS as err:
             raise HomeAssistantError(f"Failed to update the shower: {err}") from err
 
-    # ----- push -----
+    # ----- real-time push (Azure IoT Hub + FCM) -----
+
+    async def _async_start_iot_hub(self) -> None:
+        """Register as a v2 virtual controller and connect to Azure IoT Hub."""
+        if self._shutting_down:
+            return
+        try:
+            stored = await self._iot_store.async_load() or {}
+            external_id = stored.get("external_id") or str(uuid.uuid4())
+            conn_str = stored.get("connection_string")
+            host_name = stored.get("host_name")
+            iot_guid = stored.get("iot_guid")
+            hub_key = stored.get("hub_access_key")
+
+            if not conn_str and not (host_name and iot_guid and hub_key):
+                _LOGGER.info("Registering Home Assistant controller for Aqualisa Azure IoT Hub")
+                details = await self.api.register_controller(external_id, "Home Assistant")
+                conn_str = details.get("connectionString")
+                host_name = details.get("hostName")
+                iot_guid = details.get("ioTGUID")
+                hub_key = details.get("hubAccessKey")
+                await self._iot_store.async_save({
+                    "external_id": external_id,
+                    "connection_string": conn_str,
+                    "host_name": host_name,
+                    "iot_guid": iot_guid,
+                    "hub_access_key": hub_key,
+                })
+
+            creds = parse_connection_string(
+                conn_str,
+                hostname=host_name,
+                device_id=iot_guid,
+                shared_access_key=hub_key,
+            )
+            self._iot_client = AqualisaIoTHubClient(
+                self.hass.loop, creds, self._on_iot_message
+            )
+            await self._iot_client.async_start()
+        except API_ERRORS as err:
+            _LOGGER.warning(
+                "Could not register Aqualisa Azure IoT Hub controller (FCM fallback remains active): %s",
+                str(err) or type(err).__name__,
+            )
+        except Exception:  # noqa: BLE001 - IoT Hub failure must never break FCM/REST
+            _LOGGER.warning(
+                "Failed to start Aqualisa Azure IoT Hub client (FCM fallback remains active)",
+                exc_info=True,
+            )
+
+    @callback
+    def _on_iot_message(self, parsed: dict[str, str]) -> None:
+        """Handle incoming real-time JSON message from Azure IoT Hub."""
+        self._apply_realtime_update(parsed, SOURCE_IOTHUB)
 
     def _on_notification(self, notification: dict, persistent_id: str, obj=None) -> None:
         """Handle incoming FCM notification."""
@@ -562,15 +624,18 @@ class AqualisaCoordinator:
         if not parsed:
             _LOGGER.debug("Could not parse FCM message: %s", notification)
             return
+        self._apply_realtime_update(parsed, SOURCE_PUSH)
 
-        shower_id_str = parsed.get(KEY_APPLIANCES_ID)
+    def _apply_realtime_update(self, parsed: dict[str, str], source: str) -> None:
+        """Apply a real-time update from Azure IoT Hub or FCM to coordinator state."""
+        shower_id_str = parsed.get(KEY_APPLIANCES_ID) or parsed.get("appliances_id")
         if not shower_id_str:
-            _LOGGER.debug("No appliancesId in FCM message: %s", parsed)
+            _LOGGER.debug("No appliancesId in %s message: %s", source, parsed)
             return
         try:
             shower_id = int(shower_id_str)
         except (ValueError, TypeError):
-            _LOGGER.debug("Unusable appliancesId in FCM message: %s", parsed)
+            _LOGGER.debug("Unusable appliancesId in %s message: %s", source, parsed)
             return
 
         # Check timestamp freshness (discard if >15s old)
@@ -580,13 +645,14 @@ class AqualisaCoordinator:
                 msg_time = datetime.fromisoformat(ts.replace("Z", "+00:00"))
                 age = (datetime.now(tz=msg_time.tzinfo) - msg_time).total_seconds()
                 if age > 15:
-                    _LOGGER.debug("Discarding stale push message (%.1fs old)", age)
+                    _LOGGER.debug("Discarding stale %s message (%.1fs old)", source, age)
                     return
             except (ValueError, TypeError):
                 pass
 
-        parsed[KEY_SOURCE] = SOURCE_PUSH
-        _LOGGER.info("FCM update for shower %d: %s", shower_id, parsed)
+        parsed[KEY_SOURCE] = source
+        label = "IoT Hub" if source == SOURCE_IOTHUB else "FCM"
+        _LOGGER.info("%s update for shower %d: %s", label, shower_id, parsed)
         self._last_push[shower_id] = time.monotonic()
 
         # Detect shower stop transition so we pull finalised cloud usage shortly after.
@@ -793,6 +859,9 @@ class AqualisaCoordinator:
         self._active_poll_tasks.clear()
         if self._watchdog_task and not self._watchdog_task.done():
             self._watchdog_task.cancel()
+        if self._iot_client is not None:
+            await self._iot_client.async_stop()
+            self._iot_client = None
         if self._fcm_client and self._fcm_client.is_started():
             await self._fcm_client.stop()
             _LOGGER.info("Aqualisa FCM listener stopped")

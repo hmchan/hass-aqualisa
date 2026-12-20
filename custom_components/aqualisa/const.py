@@ -62,6 +62,7 @@ KEY_TIMESTAMP = "timestamp"
 # differently from a periodic REST refresh.
 KEY_SOURCE = "_source"
 SOURCE_PUSH = "push"
+SOURCE_IOTHUB = "iothub"
 SOURCE_POLL = "poll"
 
 # API messageCodes meaning the credentials themselves are wrong, as opposed to a

@@ -185,6 +185,7 @@ class AqualisaApi:
         self, method: str, path: str, role: str = "appuserrole",
         body: dict | None = None, auth: bool = True, retry: bool = True,
         *, base_url: str | None = None, params: dict | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> dict:
         """Call the API, optionally retrying transient connection failures.
 
@@ -195,6 +196,8 @@ class AqualisaApi:
         root = base_url or self.base_url
         url = f"{root}/{role}/{path}" if role else f"{root}/{path}"
         headers = {"accept": "application/json"}
+        if extra_headers:
+            headers.update(extra_headers)
         if auth and self._access_token:
             headers["Authorization"] = f"Bearer {self._access_token}"
         if method != "GET":
@@ -345,7 +348,37 @@ class AqualisaApi:
 
     async def view_shower(self, shower_id: int) -> dict:
         await self.ensure_token()
-        data = await self._request("GET", f"appliancesmodule/view?Id={shower_id}")
+        try:
+            data = await self._request(
+                "GET",
+                "appliancesmodule/view",
+                base_url=self.base_url_v2,
+                params={"Id": shower_id},
+                extra_headers={"Cache-Control": "no-cache"},
+            )
+            return data.get("details") or {}
+        except AqualisaApiError as err:
+            if err.http_status != 404:
+                raise
+            # Fall back to v1 if v2 view is unavailable for this account/region.
+            data = await self._request(
+                "GET",
+                f"appliancesmodule/view?Id={shower_id}",
+                extra_headers={"Cache-Control": "no-cache"},
+            )
+            return data.get("details") or {}
+
+    async def register_controller(
+        self, external_id: str, name: str = "Home Assistant",
+    ) -> dict:
+        """Register as an Aqualisa v2 virtual controller to get Azure IoT Hub credentials."""
+        await self.ensure_token()
+        data = await self._request(
+            "POST",
+            "controllersmodule/register",
+            base_url=self.base_url_v2,
+            body={"externalId": external_id, "name": name},
+        )
         return data.get("details") or {}
 
     async def get_usage(
