@@ -4,10 +4,11 @@
   "codeowners": ["@hmchan"],
   "config_flow": true,
   "dependencies": [],
+  "after_dependencies": ["recorder"],
   "documentation": "https://github.com/hmchan/hass-aqualisa",
   "integration_type": "hub",
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/hmchan/hass-aqualisa/issues",
   "requirements": ["firebase-messaging>=0.4.0"],
-  "version": "1.1.1"
+  "version": "1.2.0"
 }

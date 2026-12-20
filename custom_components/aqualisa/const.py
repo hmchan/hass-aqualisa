@@ -4,6 +4,13 @@ DOMAIN = "aqualisa"
 
 BASE_URL_UK = "https://appuser.aqualisa.co.uk/api/v1"
 BASE_URL_EU = "https://appuser-eu.aqualisa.co.uk/api/v1"
+BASE_URL_V2_UK = "https://appuser.aqualisa.co.uk/api/v2"
+BASE_URL_V2_EU = "https://appuser-eu.aqualisa.co.uk/api/v2"
+
+USAGE_PERIOD_INDIVIDUAL = "Individual"
+USAGE_PERIOD_DAY = "Day"
+USAGE_PERIOD_WEEK = "Week"
+USAGE_PERIOD_MONTH = "Month"
 
 # Firebase config extracted from the Aqualisa Android APK.
 # These are NOT secrets — Firebase API keys are public client identifiers

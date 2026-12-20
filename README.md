@@ -31,11 +31,26 @@ Any Aqualisa smart shower that works with the official Aqualisa app, including:
 | **Sensor** | Flow Rate | Current flow rate (Min/Med/Max) |
 | **Sensor** | Running Time | Elapsed running time (seconds) |
 | **Sensor** | Temperature State | Idle / Warming / Cooling / At Temperature |
+| **Sensor** | Last Shower Duration | Duration of the last completed shower (seconds) |
+| **Sensor** | Last Shower Temperature | Average temperature of the last completed shower (°C) |
+| **Sensor** | Cloud Water Usage Today | Server-measured water consumption today (L) |
+| **Sensor** | Cloud Shower Duration Today | Server-measured shower duration today (min) |
+| **Sensor** | Cloud Showers Today | Server-measured number of showers today |
 | **Binary Sensor** | Online | Shower connectivity status |
 | **Binary Sensor** | Running | Whether the shower is currently running |
 | **Select** | Flow Rate | Flow rate for the next start: Min, Med, or Max |
 | **Select** | Outlet | Outlet for the next start (if multiple outlets are configured) |
 | **Number** | Max Duration | Maximum duration of a shower started from Home Assistant (60–3600 seconds) |
+
+### Cloud Usage & Long-Term Statistics
+
+The integration queries Aqualisa's v2 usage API (`/api/v2/appuserrole/applianceusagemodule/usage`) on startup, every hour, and 90 seconds after a shower turns off. It imports server-measured usage directly into Home Assistant Long-Term Statistics via external statistics:
+
+- `aqualisa:water_usage` (`L`, compatible with the **Energy / Water Dashboard**)
+- `aqualisa:shower_duration` (`min`)
+- `aqualisa:shower_count` (`showers`)
+
+*(Multi-shower accounts automatically namespace these as `aqualisa:shower_<id>_*`.)* On first setup, the integration automatically backfills up to 24 months of history and continues incrementally without double-counting.
 
 ### Real-Time Updates
 

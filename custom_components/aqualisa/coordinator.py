@@ -13,10 +13,11 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
 from .api import API_ERRORS, AqualisaApi, AqualisaApiError
+from .usage_stats import async_sync_shower_usage
 from .const import (
     DOMAIN,
     DURATION_DEFAULT,
@@ -53,6 +54,7 @@ from .fcm_patch import apply_fcm_header_fix, apply_fcm_padding_patch
 _LOGGER = logging.getLogger(__name__)
 
 SIGNAL_SHOWER_UPDATE = f"{DOMAIN}_shower_update"
+SIGNAL_USAGE_UPDATE = f"{DOMAIN}_usage_update"
 
 FCM_WATCHDOG_INTERVAL = 60  # seconds between watchdog checks while healthy
 FCM_WATCHDOG_MAX_INTERVAL = 1800  # back off to 30 min while the client keeps dying
@@ -64,6 +66,11 @@ FCM_CREDENTIALS_STORAGE_VERSION = 1
 # broken push connection degrades to slow updates instead of freezing entities
 # at their last known value indefinitely.
 POLL_INTERVAL = timedelta(minutes=5)
+
+# Cloud usage statistics (v2 API) are synced hourly and shortly after a shower
+# stops so external Long-Term Statistics stay up to date without tight polling.
+USAGE_SYNC_INTERVAL = timedelta(minutes=60)
+POST_SHOWER_USAGE_SYNC_DELAY = 90  # seconds after shower stops
 
 # How long after a start or stop to disregard on/off reports that contradict it.
 # A message already on its way when the command was sent still describes the
@@ -140,6 +147,10 @@ class AqualisaCoordinator:
         self._register_retry_delay: float = FCM_WATCHDOG_INTERVAL
         self._watchdog_task: asyncio.Task | None = None
         self._unsub_poll = None
+        self._unsub_usage_poll = None
+        self._usage_summary: dict[int, dict] = {}
+        self._usage_locks: dict[int, asyncio.Lock] = {}
+        self._post_shower_sync_unsubs: dict[int, object] = {}
         self._shutting_down: bool = False
         self._credential_store = Store(hass, FCM_CREDENTIALS_STORAGE_VERSION, FCM_CREDENTIALS_STORAGE_KEY)
 
@@ -159,6 +170,12 @@ class AqualisaCoordinator:
             self.hass, self._async_fcm_watchdog(), f"{DOMAIN}_fcm_watchdog"
         )
         self._unsub_poll = async_track_time_interval(self.hass, self._async_poll, POLL_INTERVAL)
+        self._unsub_usage_poll = async_track_time_interval(
+            self.hass, self._async_usage_poll, USAGE_SYNC_INTERVAL
+        )
+        self.entry.async_create_background_task(
+            self.hass, self.async_sync_all_usage(), f"{DOMAIN}_usage_initial_sync"
+        )
 
     # ----- shower data -----
 
@@ -186,6 +203,80 @@ class AqualisaCoordinator:
     def live_state(self, shower_id: int) -> dict | None:
         """Last known live state for a shower, in push message form."""
         return (self.showers.get(shower_id) or {}).get("_live") or None
+
+    def usage_summary(self, shower_id: int) -> dict | None:
+        """Last synced cloud usage summary (today's totals) for a shower."""
+        return self._usage_summary.get(shower_id)
+
+    async def async_sync_usage(self, shower_id: int) -> None:
+        """Sync cloud usage statistics (v2 API) for one shower."""
+        if self._shutting_down or shower_id not in self.showers:
+            return
+        lock = self._usage_locks.setdefault(shower_id, asyncio.Lock())
+        if lock.locked():
+            return
+        async with lock:
+            shower = self.showers.get(shower_id) or {}
+            shower_name = (
+                shower.get("applianceName")
+                or shower.get("name")
+                or f"Aqualisa Shower {shower_id}"
+            )
+            try:
+                summary = await async_sync_shower_usage(
+                    self.hass,
+                    self.api,
+                    shower_id,
+                    shower_name,
+                    len(self.showers),
+                )
+            except API_ERRORS as err:
+                _LOGGER.warning(
+                    "Aqualisa cloud usage sync failed for shower %d: %s",
+                    shower_id,
+                    str(err) or type(err).__name__,
+                )
+                return
+            except Exception:  # noqa: BLE001 - usage sync must never disrupt live control
+                _LOGGER.exception(
+                    "Unexpected error syncing Aqualisa cloud usage for shower %d",
+                    shower_id,
+                )
+                return
+
+            if summary is not None:
+                self._usage_summary[shower_id] = summary
+                async_dispatcher_send(
+                    self.hass, f"{SIGNAL_USAGE_UPDATE}_{shower_id}", summary
+                )
+
+    async def async_sync_all_usage(self) -> None:
+        """Sync cloud usage statistics for all configured showers."""
+        for shower_id in list(self.showers):
+            if self._shutting_down:
+                break
+            await self.async_sync_usage(shower_id)
+
+    async def _async_usage_poll(self, _now=None) -> None:
+        """Periodic hourly usage sync."""
+        await self.async_sync_all_usage()
+
+    def _schedule_post_shower_usage_sync(self, shower_id: int) -> None:
+        """Schedule a delayed usage sync after a shower turns off."""
+        if self._shutting_down:
+            return
+        prev = self._post_shower_sync_unsubs.pop(shower_id, None)
+        if prev is not None:
+            prev()
+
+        def _trigger(_now) -> None:
+            self._post_shower_sync_unsubs.pop(shower_id, None)
+            if not self._shutting_down:
+                self.hass.async_create_task(self.async_sync_usage(shower_id))
+
+        self._post_shower_sync_unsubs[shower_id] = async_call_later(
+            self.hass, POST_SHOWER_USAGE_SYNC_DELAY, _trigger
+        )
 
     def _push_is_fresh(self, shower_id: int) -> bool:
         """True when a push for this shower arrived within the last poll interval."""
@@ -407,12 +498,20 @@ class AqualisaCoordinator:
         _LOGGER.info("FCM update for shower %d: %s", shower_id, parsed)
         self._last_push[shower_id] = time.monotonic()
 
+        # Detect shower stop transition so we pull finalised cloud usage shortly after.
+        was_running = (
+            (self.showers.get(shower_id) or {}).get("_live", {}).get(KEY_LIVE_ON_OFF) == "1"
+        )
+
         # Update shower live data
         if shower_id in self.showers:
             self._adopt_requested(shower_id, parsed)
         update = self._settle(shower_id, parsed)
         if shower_id in self.showers:
             self.showers[shower_id].setdefault("_live", {}).update(update)
+
+        if was_running and update.get(KEY_LIVE_ON_OFF) == "0":
+            self._schedule_post_shower_usage_sync(shower_id)
 
         # Notify entities
         async_dispatcher_send(self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}", update)
@@ -587,6 +686,12 @@ class AqualisaCoordinator:
         if self._unsub_poll:
             self._unsub_poll()
             self._unsub_poll = None
+        if self._unsub_usage_poll:
+            self._unsub_usage_poll()
+            self._unsub_usage_poll = None
+        for unsub in self._post_shower_sync_unsubs.values():
+            unsub()
+        self._post_shower_sync_unsubs.clear()
         if self._watchdog_task and not self._watchdog_task.done():
             self._watchdog_task.cancel()
         if self._fcm_client and self._fcm_client.is_started():
