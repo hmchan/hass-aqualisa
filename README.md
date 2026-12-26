@@ -66,7 +66,7 @@ The water heater's target temperature, the two selects and the max duration numb
 - While the shower is running they follow it, so a change made at the shower's own controls or in the Aqualisa app shows up here.
 - While it is off they are yours: nothing overwrites a value you have chosen for next time.
 
-Changing the target temperature while the shower is running applies immediately. Changing the flow rate or outlet while it is running only takes effect at the next start.
+Changing the target temperature, flow rate, or outlet while the shower is running applies immediately.
 
 ### Multi-Factor Authentication
 
