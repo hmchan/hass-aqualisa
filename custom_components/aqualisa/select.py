@@ -8,10 +8,11 @@ shown is always the one a start will actually request.
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, FLOW_MAX, FLOW_NAME_TO_VALUE, FLOW_NAMES
+from .const import DOMAIN, FLOW_MAX, FLOW_NAME_TO_VALUE, FLOW_NAMES, KEY_LIVE_ON_OFF
 from .coordinator import SIGNAL_SHOWER_UPDATE, AqualisaCoordinator
 
 
@@ -80,11 +81,26 @@ class AqualisaFlowSelect(AqualisaSettingSelect):
     def _current(self) -> str:
         return FLOW_NAMES.get(self._coordinator.flow(self._shower_id), FLOW_NAMES[FLOW_MAX])
 
+    def _is_running(self) -> bool:
+        """True when the shower is currently running."""
+        live = self._coordinator.live_state(self._shower_id) or {}
+        return live.get(KEY_LIVE_ON_OFF) == "1"
+
     async def async_select_option(self, option: str) -> None:
-        """Change flow rate."""
-        self._coordinator.settings(self._shower_id)["flow"] = FLOW_NAME_TO_VALUE.get(
-            option, FLOW_MAX
-        )
+        """Change flow rate, applying immediately if the shower is running."""
+        settings = self._coordinator.settings(self._shower_id)
+        had_previous = "flow" in settings
+        previous = settings.get("flow")
+        settings["flow"] = FLOW_NAME_TO_VALUE.get(option, FLOW_MAX)
+        if self._is_running():
+            try:
+                await self._coordinator.async_update_shower(self._shower_id)
+            except HomeAssistantError:
+                if had_previous:
+                    settings["flow"] = previous
+                else:
+                    settings.pop("flow", None)
+                raise
         self._attr_current_option = self._current()
         self.async_write_ha_state()
 
@@ -112,10 +128,23 @@ class AqualisaOutletSelect(AqualisaSettingSelect):
         return self._attr_options[0] if self._attr_options else None
 
     async def async_select_option(self, option: str) -> None:
-        """Change outlet."""
+        """Change outlet, applying immediately if the shower is running."""
+        settings = self._coordinator.settings(self._shower_id)
+        had_previous = "outlet_id" in settings
+        previous = settings.get("outlet_id")
         for name, outlet in zip(self._attr_options, self._outlets):
             if name == option:
-                self._coordinator.settings(self._shower_id)["outlet_id"] = outlet.get("outletsId")
+                settings["outlet_id"] = outlet.get("outletsId")
                 break
+        live = self._coordinator.live_state(self._shower_id) or {}
+        if live.get(KEY_LIVE_ON_OFF) == "1":
+            try:
+                await self._coordinator.async_update_shower(self._shower_id)
+            except HomeAssistantError:
+                if had_previous:
+                    settings["outlet_id"] = previous
+                else:
+                    settings.pop("outlet_id", None)
+                raise
         self._attr_current_option = self._current()
         self.async_write_ha_state()

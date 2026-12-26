@@ -9,14 +9,16 @@ from datetime import datetime, timedelta
 from firebase_messaging import FcmPushClient, FcmRegisterConfig, FcmPushClientConfig
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
 from .api import API_ERRORS, AqualisaApi, AqualisaApiError
+from .iot_hub import AqualisaIoTHubClient, parse_connection_string
+from .usage_stats import async_sync_shower_usage
 from .const import (
     DOMAIN,
     DURATION_DEFAULT,
@@ -42,6 +44,7 @@ from .const import (
     KEY_TIMESTAMP,
     KEY_USAGE_AVG_TEMP,
     KEY_USAGE_RUN_TIME,
+    SOURCE_IOTHUB,
     SOURCE_POLL,
     SOURCE_PUSH,
     TEMP_DEFAULT,
@@ -53,17 +56,32 @@ from .fcm_patch import apply_fcm_header_fix, apply_fcm_padding_patch
 _LOGGER = logging.getLogger(__name__)
 
 SIGNAL_SHOWER_UPDATE = f"{DOMAIN}_shower_update"
+SIGNAL_USAGE_UPDATE = f"{DOMAIN}_usage_update"
 
 FCM_WATCHDOG_INTERVAL = 60  # seconds between watchdog checks while healthy
 FCM_WATCHDOG_MAX_INTERVAL = 1800  # back off to 30 min while the client keeps dying
 FCM_STARTUP_RETRIES = 10
 FCM_CREDENTIALS_STORAGE_KEY = f"{DOMAIN}_fcm_credentials"
 FCM_CREDENTIALS_STORAGE_VERSION = 1
+IOT_CONTROLLER_STORAGE_VERSION = 1
 
-# Fallback REST poll. Push is still the primary path; this only exists so that a
-# broken push connection degrades to slow updates instead of freezing entities
-# at their last known value indefinitely.
+# Fallback REST poll while idle. Push is still the primary path; this only
+# exists so that a broken push connection degrades to slow updates instead of
+# freezing entities at their last known value indefinitely.
 POLL_INTERVAL = timedelta(minutes=5)
+
+# Aqualisa's cloud does not reliably send FCM pushes as the shower warms up or
+# reaches target temperature (pushes mainly fire on start/stop/control changes).
+# Poll appliancesmodule/view at a short interval ONLY while a shower is running
+# so temperature_state ("Warming" -> "At Temperature"), live_temperature, and
+# live_time_run stay current, and stop immediately when the shower turns off.
+ACTIVE_POLL_INTERVAL = 5  # seconds while a shower is actively running
+ACTIVE_POLL_PUSH_SKIP = 2.0  # seconds to skip poll right after a fresh FCM push
+
+# Cloud usage statistics (v2 API) are synced hourly and shortly after a shower
+# stops so external Long-Term Statistics stay up to date without tight polling.
+USAGE_SYNC_INTERVAL = timedelta(minutes=60)
+POST_SHOWER_USAGE_SYNC_DELAY = 90  # seconds after shower stops
 
 # How long after a start or stop to disregard on/off reports that contradict it.
 # A message already on its way when the command was sent still describes the
@@ -140,11 +158,20 @@ class AqualisaCoordinator:
         self._register_retry_delay: float = FCM_WATCHDOG_INTERVAL
         self._watchdog_task: asyncio.Task | None = None
         self._unsub_poll = None
+        self._unsub_usage_poll = None
+        self._usage_summary: dict[int, dict] = {}
+        self._usage_locks: dict[int, asyncio.Lock] = {}
+        self._post_shower_sync_unsubs: dict[int, object] = {}
+        self._active_poll_tasks: dict[int, asyncio.Task] = {}
+        self._iot_client: AqualisaIoTHubClient | None = None
+        self._iot_store = Store(
+            hass, IOT_CONTROLLER_STORAGE_VERSION, f"{DOMAIN}_iot_controller_{entry.entry_id}"
+        )
         self._shutting_down: bool = False
         self._credential_store = Store(hass, FCM_CREDENTIALS_STORAGE_VERSION, FCM_CREDENTIALS_STORAGE_KEY)
 
     async def async_setup(self) -> None:
-        """Initial data fetch and FCM setup."""
+        """Initial data fetch, Azure IoT Hub and FCM setup."""
         await self.async_refresh()
         # Restore persisted FCM credentials
         stored = await self._credential_store.async_load()
@@ -152,13 +179,25 @@ class AqualisaCoordinator:
             self._fcm_credentials = stored.get("credentials")
             self._installation_id = stored.get("installation_id", self._installation_id)
             _LOGGER.debug("Restored persisted FCM credentials")
-        # The watchdog performs the initial start and then supervises it. Starting
-        # FCM here would block config entry setup for minutes when the network is
-        # down, since startup retries back off up to 60s each.
+        # Start Azure IoT Hub real-time listener (official v2 app channel) in background
+        self.entry.async_create_background_task(
+            self.hass, self._async_start_iot_hub(), f"{DOMAIN}_iot_hub_startup"
+        )
+        # Keep FCM watchdog as secondary push channel
         self._watchdog_task = self.entry.async_create_background_task(
             self.hass, self._async_fcm_watchdog(), f"{DOMAIN}_fcm_watchdog"
         )
         self._unsub_poll = async_track_time_interval(self.hass, self._async_poll, POLL_INTERVAL)
+        self._unsub_usage_poll = async_track_time_interval(
+            self.hass, self._async_usage_poll, USAGE_SYNC_INTERVAL
+        )
+        self.entry.async_create_background_task(
+            self.hass, self.async_sync_all_usage(), f"{DOMAIN}_usage_initial_sync"
+        )
+        # If any shower is already running at startup, start active polling.
+        for shower_id in self.showers:
+            if (self.live_state(shower_id) or {}).get(KEY_LIVE_ON_OFF) == "1":
+                self._start_active_poll(shower_id)
 
     # ----- shower data -----
 
@@ -187,6 +226,155 @@ class AqualisaCoordinator:
         """Last known live state for a shower, in push message form."""
         return (self.showers.get(shower_id) or {}).get("_live") or None
 
+    def usage_summary(self, shower_id: int) -> dict | None:
+        """Last synced cloud usage summary (today's totals) for a shower."""
+        return self._usage_summary.get(shower_id)
+
+    async def async_sync_usage(self, shower_id: int) -> None:
+        """Sync cloud usage statistics (v2 API) for one shower."""
+        if self._shutting_down or shower_id not in self.showers:
+            return
+        lock = self._usage_locks.setdefault(shower_id, asyncio.Lock())
+        if lock.locked():
+            return
+        async with lock:
+            shower = self.showers.get(shower_id) or {}
+            shower_name = (
+                shower.get("applianceName")
+                or shower.get("name")
+                or f"Aqualisa Shower {shower_id}"
+            )
+            try:
+                summary = await async_sync_shower_usage(
+                    self.hass,
+                    self.api,
+                    shower_id,
+                    shower_name,
+                    len(self.showers),
+                )
+            except API_ERRORS as err:
+                _LOGGER.warning(
+                    "Aqualisa cloud usage sync failed for shower %d: %s",
+                    shower_id,
+                    str(err) or type(err).__name__,
+                )
+                return
+            except Exception:  # noqa: BLE001 - usage sync must never disrupt live control
+                _LOGGER.exception(
+                    "Unexpected error syncing Aqualisa cloud usage for shower %d",
+                    shower_id,
+                )
+                return
+
+            if summary is not None:
+                self._usage_summary[shower_id] = summary
+                async_dispatcher_send(
+                    self.hass, f"{SIGNAL_USAGE_UPDATE}_{shower_id}", summary
+                )
+
+    async def async_sync_all_usage(self) -> None:
+        """Sync cloud usage statistics for all configured showers."""
+        for shower_id in list(self.showers):
+            if self._shutting_down:
+                break
+            await self.async_sync_usage(shower_id)
+
+    async def _async_usage_poll(self, _now=None) -> None:
+        """Periodic hourly usage sync."""
+        await self.async_sync_all_usage()
+
+    def _schedule_post_shower_usage_sync(self, shower_id: int) -> None:
+        """Schedule a delayed usage sync after a shower turns off."""
+        if self._shutting_down:
+            return
+        prev = self._post_shower_sync_unsubs.pop(shower_id, None)
+        if prev is not None:
+            prev()
+
+        @callback
+        def _trigger(_now) -> None:
+            self._post_shower_sync_unsubs.pop(shower_id, None)
+            if not self._shutting_down:
+                self.hass.async_create_task(self.async_sync_usage(shower_id))
+
+        self._post_shower_sync_unsubs[shower_id] = async_call_later(
+            self.hass, POST_SHOWER_USAGE_SYNC_DELAY, _trigger
+        )
+
+    def _start_active_poll(self, shower_id: int) -> None:
+        """Start fast REST polling for a running shower."""
+        if self._shutting_down:
+            return
+        existing = self._active_poll_tasks.get(shower_id)
+        if existing is not None and not existing.done():
+            return
+        self._active_poll_tasks[shower_id] = self.entry.async_create_background_task(
+            self.hass,
+            self._async_active_poll_loop(shower_id),
+            f"{DOMAIN}_active_poll_{shower_id}",
+        )
+
+    def _stop_active_poll(self, shower_id: int) -> None:
+        """Stop fast REST polling for a shower that is no longer running."""
+        task = self._active_poll_tasks.pop(shower_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _async_active_poll_loop(self, shower_id: int) -> None:
+        """Poll appliancesmodule/view every few seconds while the shower is running."""
+        _LOGGER.debug("Starting active poll loop for shower %d", shower_id)
+        try:
+            while not self._shutting_down:
+                await asyncio.sleep(ACTIVE_POLL_INTERVAL)
+                if self._shutting_down or shower_id not in self.showers:
+                    break
+                current_live = self.live_state(shower_id) or {}
+                if (
+                    current_live.get(KEY_LIVE_ON_OFF) != "1"
+                    and shower_id not in self._pending_command
+                ):
+                    break
+                # Avoid overwriting a brand-new FCM push with an older cloud snapshot.
+                last_push = self._last_push.get(shower_id)
+                if last_push is not None and time.monotonic() - last_push < ACTIVE_POLL_PUSH_SKIP:
+                    continue
+                try:
+                    details = await self.api.view_shower(shower_id)
+                except API_ERRORS as err:
+                    _LOGGER.debug(
+                        "Active poll for shower %d failed: %s",
+                        shower_id,
+                        str(err) or type(err).__name__,
+                    )
+                    continue
+                except Exception:  # noqa: BLE001 - never crash the active poller
+                    _LOGGER.exception("Unexpected error in active poll for shower %d", shower_id)
+                    continue
+
+                live = normalise_live(details)
+                _LOGGER.debug("Active poll v2 view for shower %d: %s", shower_id, live)
+                if not live:
+                    continue
+                was_running = (
+                    (self.showers.get(shower_id) or {}).get("_live", {}).get(KEY_LIVE_ON_OFF) == "1"
+                )
+                self._adopt_requested(shower_id, live)
+                update = self._settle(shower_id, live)
+                self.showers[shower_id].setdefault("_live", {}).update(update)
+                async_dispatcher_send(
+                    self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}", update
+                )
+                if update.get(KEY_LIVE_ON_OFF) == "0":
+                    if was_running:
+                        self._schedule_post_shower_usage_sync(shower_id)
+                    break
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self._active_poll_tasks.get(shower_id) is asyncio.current_task():
+                self._active_poll_tasks.pop(shower_id, None)
+            _LOGGER.debug("Stopped active poll loop for shower %d", shower_id)
+
     def _push_is_fresh(self, shower_id: int) -> bool:
         """True when a push for this shower arrived within the last poll interval."""
         last = self._last_push.get(shower_id)
@@ -212,10 +400,13 @@ class AqualisaCoordinator:
             live = self.live_state(shower_id)
             if live:
                 self._adopt_requested(shower_id, live)
+                settled = self._settle(shower_id, live)
                 async_dispatcher_send(
                     self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}",
-                    self._settle(shower_id, live),
+                    settled,
                 )
+                if settled.get(KEY_LIVE_ON_OFF) == "1":
+                    self._start_active_poll(shower_id)
 
     def _poll_failed(self, err: Exception) -> None:
         """Log a poll failure once, not on every attempt of an outage."""
@@ -346,6 +537,7 @@ class AqualisaCoordinator:
         except API_ERRORS as err:
             raise HomeAssistantError(f"Failed to turn on the shower: {err}") from err
         self._expect(shower_id, True)
+        self._start_active_poll(shower_id)
 
     async def async_stop_shower(self, shower_id: int) -> None:
         """Stop the shower."""
@@ -368,7 +560,60 @@ class AqualisaCoordinator:
         except API_ERRORS as err:
             raise HomeAssistantError(f"Failed to update the shower: {err}") from err
 
-    # ----- push -----
+    # ----- real-time push (Azure IoT Hub + FCM) -----
+
+    async def _async_start_iot_hub(self) -> None:
+        """Register as a v2 virtual controller and connect to Azure IoT Hub."""
+        if self._shutting_down:
+            return
+        try:
+            stored = await self._iot_store.async_load() or {}
+            external_id = stored.get("external_id") or str(uuid.uuid4())
+            conn_str = stored.get("connection_string")
+            host_name = stored.get("host_name")
+            iot_guid = stored.get("iot_guid")
+            hub_key = stored.get("hub_access_key")
+
+            if not conn_str and not (host_name and iot_guid and hub_key):
+                _LOGGER.info("Registering Home Assistant controller for Aqualisa Azure IoT Hub")
+                details = await self.api.register_controller(external_id, "Home Assistant")
+                conn_str = details.get("connectionString")
+                host_name = details.get("hostName")
+                iot_guid = details.get("ioTGUID")
+                hub_key = details.get("hubAccessKey")
+                await self._iot_store.async_save({
+                    "external_id": external_id,
+                    "connection_string": conn_str,
+                    "host_name": host_name,
+                    "iot_guid": iot_guid,
+                    "hub_access_key": hub_key,
+                })
+
+            creds = parse_connection_string(
+                conn_str,
+                hostname=host_name,
+                device_id=iot_guid,
+                shared_access_key=hub_key,
+            )
+            self._iot_client = AqualisaIoTHubClient(
+                self.hass.loop, creds, self._on_iot_message
+            )
+            await self._iot_client.async_start()
+        except API_ERRORS as err:
+            _LOGGER.warning(
+                "Could not register Aqualisa Azure IoT Hub controller (FCM fallback remains active): %s",
+                str(err) or type(err).__name__,
+            )
+        except Exception:  # noqa: BLE001 - IoT Hub failure must never break FCM/REST
+            _LOGGER.warning(
+                "Failed to start Aqualisa Azure IoT Hub client (FCM fallback remains active)",
+                exc_info=True,
+            )
+
+    @callback
+    def _on_iot_message(self, parsed: dict[str, str]) -> None:
+        """Handle incoming real-time JSON message from Azure IoT Hub."""
+        self._apply_realtime_update(parsed, SOURCE_IOTHUB)
 
     def _on_notification(self, notification: dict, persistent_id: str, obj=None) -> None:
         """Handle incoming FCM notification."""
@@ -380,15 +625,18 @@ class AqualisaCoordinator:
         if not parsed:
             _LOGGER.debug("Could not parse FCM message: %s", notification)
             return
+        self._apply_realtime_update(parsed, SOURCE_PUSH)
 
-        shower_id_str = parsed.get(KEY_APPLIANCES_ID)
+    def _apply_realtime_update(self, parsed: dict[str, str], source: str) -> None:
+        """Apply a real-time update from Azure IoT Hub or FCM to coordinator state."""
+        shower_id_str = parsed.get(KEY_APPLIANCES_ID) or parsed.get("appliances_id")
         if not shower_id_str:
-            _LOGGER.debug("No appliancesId in FCM message: %s", parsed)
+            _LOGGER.debug("No appliancesId in %s message: %s", source, parsed)
             return
         try:
             shower_id = int(shower_id_str)
         except (ValueError, TypeError):
-            _LOGGER.debug("Unusable appliancesId in FCM message: %s", parsed)
+            _LOGGER.debug("Unusable appliancesId in %s message: %s", source, parsed)
             return
 
         # Check timestamp freshness (discard if >15s old)
@@ -398,14 +646,20 @@ class AqualisaCoordinator:
                 msg_time = datetime.fromisoformat(ts.replace("Z", "+00:00"))
                 age = (datetime.now(tz=msg_time.tzinfo) - msg_time).total_seconds()
                 if age > 15:
-                    _LOGGER.debug("Discarding stale push message (%.1fs old)", age)
+                    _LOGGER.debug("Discarding stale %s message (%.1fs old)", source, age)
                     return
             except (ValueError, TypeError):
                 pass
 
-        parsed[KEY_SOURCE] = SOURCE_PUSH
-        _LOGGER.info("FCM update for shower %d: %s", shower_id, parsed)
+        parsed[KEY_SOURCE] = source
+        label = "IoT Hub" if source == SOURCE_IOTHUB else "FCM"
+        _LOGGER.info("%s update for shower %d: %s", label, shower_id, parsed)
         self._last_push[shower_id] = time.monotonic()
+
+        # Detect shower stop transition so we pull finalised cloud usage shortly after.
+        was_running = (
+            (self.showers.get(shower_id) or {}).get("_live", {}).get(KEY_LIVE_ON_OFF) == "1"
+        )
 
         # Update shower live data
         if shower_id in self.showers:
@@ -413,6 +667,13 @@ class AqualisaCoordinator:
         update = self._settle(shower_id, parsed)
         if shower_id in self.showers:
             self.showers[shower_id].setdefault("_live", {}).update(update)
+
+        if update.get(KEY_LIVE_ON_OFF) == "1":
+            self._start_active_poll(shower_id)
+        elif update.get(KEY_LIVE_ON_OFF) == "0":
+            self._stop_active_poll(shower_id)
+            if was_running:
+                self._schedule_post_shower_usage_sync(shower_id)
 
         # Notify entities
         async_dispatcher_send(self.hass, f"{SIGNAL_SHOWER_UPDATE}_{shower_id}", update)
@@ -587,8 +848,21 @@ class AqualisaCoordinator:
         if self._unsub_poll:
             self._unsub_poll()
             self._unsub_poll = None
+        if self._unsub_usage_poll:
+            self._unsub_usage_poll()
+            self._unsub_usage_poll = None
+        for unsub in self._post_shower_sync_unsubs.values():
+            unsub()
+        self._post_shower_sync_unsubs.clear()
+        for task in self._active_poll_tasks.values():
+            if not task.done():
+                task.cancel()
+        self._active_poll_tasks.clear()
         if self._watchdog_task and not self._watchdog_task.done():
             self._watchdog_task.cancel()
+        if self._iot_client is not None:
+            await self._iot_client.async_stop()
+            self._iot_client = None
         if self._fcm_client and self._fcm_client.is_started():
             await self._fcm_client.stop()
             _LOGGER.info("Aqualisa FCM listener stopped")

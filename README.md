@@ -31,17 +31,32 @@ Any Aqualisa smart shower that works with the official Aqualisa app, including:
 | **Sensor** | Flow Rate | Current flow rate (Min/Med/Max) |
 | **Sensor** | Running Time | Elapsed running time (seconds) |
 | **Sensor** | Temperature State | Idle / Warming / Cooling / At Temperature |
+| **Sensor** | Last Shower Duration | Duration of the last completed shower (seconds) |
+| **Sensor** | Last Shower Temperature | Average temperature of the last completed shower (°C) |
+| **Sensor** | Cloud Water Usage Today | Server-measured water consumption today (L) |
+| **Sensor** | Cloud Shower Duration Today | Server-measured shower duration today (min) |
+| **Sensor** | Cloud Showers Today | Server-measured number of showers today |
 | **Binary Sensor** | Online | Shower connectivity status |
 | **Binary Sensor** | Running | Whether the shower is currently running |
 | **Select** | Flow Rate | Flow rate for the next start: Min, Med, or Max |
 | **Select** | Outlet | Outlet for the next start (if multiple outlets are configured) |
 | **Number** | Max Duration | Maximum duration of a shower started from Home Assistant (60–3600 seconds) |
 
+### Cloud Usage & Long-Term Statistics
+
+The integration queries Aqualisa's v2 usage API (`/api/v2/appuserrole/applianceusagemodule/usage`) on startup, every hour, and 90 seconds after a shower turns off. It imports server-measured usage directly into Home Assistant Long-Term Statistics via external statistics:
+
+- `aqualisa:water_usage` (`L`, compatible with the **Energy / Water Dashboard**)
+- `aqualisa:shower_duration` (`min`)
+- `aqualisa:shower_count` (`showers`)
+
+*(Multi-shower accounts automatically namespace these as `aqualisa:shower_<id>_*`.)* On first setup, the integration automatically backfills up to 24 months of history and continues incrementally without double-counting.
+
 ### Real-Time Updates
 
-This integration uses **Firebase Cloud Messaging (FCM)** to receive push notifications directly from the Aqualisa cloud. Entity states update instantly when the shower is operated from any source — the physical controls, the Aqualisa app, or Home Assistant itself.
+This integration connects directly to **Aqualisa's Azure IoT Hub** (via the v2 virtual controller registration endpoint `/api/v2/appuserrole/controllersmodule/register` over MQTT/TLS, matching the official app) with **Firebase Cloud Messaging (FCM)** kept active as a secondary fallback. Entity states update immediately when the shower is operated from any source — the physical controls, the Aqualisa app, or Home Assistant itself.
 
-Push is the primary path, but the integration also refreshes over REST every 5 minutes. That way a push connection that stops delivering degrades to slow updates rather than leaving every entity frozen at its last known value. Entities are also seeded from the API on startup, so they show real values immediately instead of `unknown` until the shower is next used.
+While a shower is actively running, the integration also polls `/api/v2/appuserrole/appliancesmodule/view` (with `Cache-Control: no-cache`) every 5 seconds and locally ticks the **Running Time** sensor every 5 seconds from the last server-reported value. While idle, it falls back to a 5-minute REST refresh so entities never freeze at stale values, and seeds from the API on startup so sensors show real values immediately instead of `unknown`.
 
 ### Start Settings
 
@@ -51,7 +66,7 @@ The water heater's target temperature, the two selects and the max duration numb
 - While the shower is running they follow it, so a change made at the shower's own controls or in the Aqualisa app shows up here.
 - While it is off they are yours: nothing overwrites a value you have chosen for next time.
 
-Changing the target temperature while the shower is running applies immediately. Changing the flow rate or outlet while it is running only takes effect at the next start.
+Changing the target temperature, flow rate, or outlet while the shower is running applies immediately.
 
 ### Multi-Factor Authentication
 

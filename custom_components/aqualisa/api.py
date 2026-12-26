@@ -7,7 +7,14 @@ from datetime import datetime, timezone
 
 import aiohttp
 
-from .const import AUTH_ERROR_CODES, BASE_URL_EU, BASE_URL_UK, REGION_EU
+from .const import (
+    AUTH_ERROR_CODES,
+    BASE_URL_EU,
+    BASE_URL_UK,
+    BASE_URL_V2_EU,
+    BASE_URL_V2_UK,
+    REGION_EU,
+)
 
 # Keep retries short. This helper backs config entry setup as well as the
 # control calls, so a long backoff would stall setup and, worse, turn a shower
@@ -98,6 +105,12 @@ class AqualisaApi:
         return BASE_URL_UK
 
     @property
+    def base_url_v2(self) -> str:
+        if self._region == REGION_EU:
+            return BASE_URL_V2_EU
+        return BASE_URL_V2_UK
+
+    @property
     def access_token(self) -> str | None:
         return self._access_token
 
@@ -129,7 +142,7 @@ class AqualisaApi:
 
     async def _send(
         self, method: str, url: str, headers: dict, body: dict | None,
-        timeout: aiohttp.ClientTimeout,
+        timeout: aiohttp.ClientTimeout, params: dict | None = None,
     ) -> dict:
         """Make one HTTP exchange and return the decoded success payload.
 
@@ -138,7 +151,9 @@ class AqualisaApi:
         codes out of the body whatever the HTTP status was. Do the same, so a
         rejection that arrives as, say, a 401 with a JSON body keeps its codes.
         """
-        kwargs = {"headers": headers, "timeout": timeout}
+        kwargs: dict = {"headers": headers, "timeout": timeout}
+        if params:
+            kwargs["params"] = params
         if method != "GET":
             kwargs["json"] = body or {}
 
@@ -169,6 +184,8 @@ class AqualisaApi:
     async def _request(
         self, method: str, path: str, role: str = "appuserrole",
         body: dict | None = None, auth: bool = True, retry: bool = True,
+        *, base_url: str | None = None, params: dict | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> dict:
         """Call the API, optionally retrying transient connection failures.
 
@@ -176,8 +193,11 @@ class AqualisaApi:
         retried control call can land long after the user asked for it, which
         for a shower means water starting unexpectedly.
         """
-        url = f"{self.base_url}/{role}/{path}" if role else f"{self.base_url}/{path}"
+        root = base_url or self.base_url
+        url = f"{root}/{role}/{path}" if role else f"{root}/{path}"
         headers = {"accept": "application/json"}
+        if extra_headers:
+            headers.update(extra_headers)
         if auth and self._access_token:
             headers["Authorization"] = f"Bearer {self._access_token}"
         if method != "GET":
@@ -190,7 +210,7 @@ class AqualisaApi:
         attempt = 0
         while attempt < attempts:
             try:
-                return await self._send(method, url, headers, body, timeout)
+                return await self._send(method, url, headers, body, timeout, params=params)
 
             except AqualisaApiError as err:
                 if not (auth and err.http_status == 401):
@@ -328,7 +348,61 @@ class AqualisaApi:
 
     async def view_shower(self, shower_id: int) -> dict:
         await self.ensure_token()
-        data = await self._request("GET", f"appliancesmodule/view?Id={shower_id}")
+        try:
+            data = await self._request(
+                "GET",
+                "appliancesmodule/view",
+                base_url=self.base_url_v2,
+                params={"Id": shower_id},
+                extra_headers={"Cache-Control": "no-cache"},
+            )
+            return data.get("details") or {}
+        except AqualisaApiError as err:
+            if err.http_status != 404:
+                raise
+            # Fall back to v1 if v2 view is unavailable for this account/region.
+            data = await self._request(
+                "GET",
+                f"appliancesmodule/view?Id={shower_id}",
+                extra_headers={"Cache-Control": "no-cache"},
+            )
+            return data.get("details") or {}
+
+    async def register_controller(
+        self, external_id: str, name: str = "Home Assistant",
+    ) -> dict:
+        """Register as an Aqualisa v2 virtual controller to get Azure IoT Hub credentials."""
+        await self.ensure_token()
+        data = await self._request(
+            "POST",
+            "controllersmodule/register",
+            base_url=self.base_url_v2,
+            body={"externalId": external_id, "name": name},
+        )
+        return data.get("details") or {}
+
+    async def get_usage(
+        self,
+        shower_id: int,
+        period_type: str,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> dict:
+        """Fetch server-side usage aggregates and intervals from Aqualisa v2 API."""
+        await self.ensure_token()
+        start_str = start_time.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        end_str = end_time.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        data = await self._request(
+            "GET",
+            "applianceusagemodule/usage",
+            base_url=self.base_url_v2,
+            params={
+                "AppliancesId": shower_id,
+                "TimePeriodType": period_type,
+                "StartTime": start_str,
+                "EndTime": end_str,
+            },
+        )
         return data.get("details") or {}
 
     async def start_shower(
